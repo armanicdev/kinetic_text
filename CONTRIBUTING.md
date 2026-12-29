@@ -9,6 +9,11 @@ The rule of the engine: shape once, then re-draw units of that one layout
 from its class twins (the same layout with only one class of units inked),
 clipped to their cells, so every letter moves with all of its ink. Twins
 change paint attributes only — never anything that could re-shape the text.
+`test/whole_letters_test.dart` checks it in pixels: a letter that moves is the
+letter at rest, moved, and what moves and what rests make the whole text.
+
+A frame costs what moves in it. Record once and replay; never walk a paragraph
+per letter.
 
 Directional work reads the text, not the page: a sweep, a marker or a
 cursor takes its direction from `frame.directionOf(slice)` (or a unit's own
@@ -23,6 +28,7 @@ is where it gets asserted.
 
 ```bash
 flutter pub get
+dart format lib example/lib
 flutter analyze --fatal-infos
 flutter test
 ```
@@ -34,7 +40,10 @@ as on stable; CI runs both.
 
 1. Extend `TextEffect` (or `StaggeredEffect` for a one-shot reveal).
 2. Read `TextFrame.progress` for a one-shot, `TextFrame.time` for a loop —
-   and report `continuous => true` for a loop, so the host keeps a clock.
+   and report `continuous => true` for a loop, so the host keeps a clock. A
+   loop that rests overrides `nextChange`, so the host can let go of it; the
+   test in `test/idle_test.dart` ("no loop changes before it said it would")
+   holds it to its word.
 3. Decide `motionOnly`: a fill or a marker is not motion and should survive
    reduced motion; anything that moves should not.
 4. Write poses (`frame.pose(i)`), ink passes (`frame.ink`) or decor

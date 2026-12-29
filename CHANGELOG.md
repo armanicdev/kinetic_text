@@ -1,5 +1,96 @@
 # Changelog
 
+## 1.3.0
+
+Every letter really does move whole, a moving letter costs the same in a
+paragraph as in a word, and a label standing still costs nothing.
+
+### Faster
+
+Measured in release builds, against 1.2.1:
+
+- **Frames.** Each moving letter used to walk its whole paragraph again, so a
+  frame grew with the square of the text. The class twins are now recorded
+  once and replayed: a frame of 25 moving letters takes a third of the UI
+  thread's time, one of 165 letters about a tenth.
+- **Letters that move as one share one layer** — a word gliding, a cross-fade,
+  anything with `stagger: 0`: one layer a line instead of one a letter. A
+  `Glow` round moving letters no longer doubles their layers.
+- **Loops rest.** A `Shimmer` or `Spotlight` between sweeps, a `Typewriter`
+  cursor between blinks, a `Flicker` or `Sparkle` between glints let go of the
+  frame clock until they next move: a blinking cursor draws four frames a
+  second instead of sixty. A label with nothing to play is still at once.
+- **`TextMorph`** builds an exchange once instead of every frame, and shapes
+  each text once: half the work on mount and on every change.
+- **Shaping** is about three times faster, and is skipped altogether for a new
+  colour (a theme fading from light to dark) and for a box that resizes
+  without moving a line break. Letters are only measured once something acts
+  on them.
+
+### Fixed
+
+What is drawn:
+
+- **Ligatures are one unit**, as 1.0.0 said they were. The three letters of an
+  `ffi` and the two of a lam-alef each flew off with a slice of the glyph, in
+  every font that has them, Roboto included.
+- **A moving letter is as tall as a resting one.** Where the font engine hints
+  (FreeType: Linux, Android, the web's WebAssembly renderer) round letters
+  could lose a row of pixels, top and bottom, for as long as they moved.
+- **No seams.** Joined letters fading together showed a dark tick at every
+  join.
+- **The ellipsis** of a text cut after a space vanished while anything moved.
+  It belongs to the last letter now, and moves with it.
+- A word broken over several lines moves with all of its lines.
+- `MorphStyle.fold` leaves no hairlines above and below the text.
+- `Scramble` sets its stand-ins in the full style of nested spans.
+
+`KineticText`, `TextMorph` and `TickerText`:
+
+- **A font that loads late** (`google_fonts`, a web font) is picked up. The
+  text used to stay in the stand-in font for good.
+- `reduceMotion` takes effect when it changes on a live widget.
+
+`KineticText`:
+
+- A `KineticController` survives a keyed replacement of its label. The new
+  label attached it, then the old one's disposal silently detached it.
+- `onEnd` may call `setState` under reduced motion; it used to be called in
+  the middle of a build. It is now also called for a replay under reduced
+  motion, and no longer for a label with `autoplay: false` that never played.
+- The ambient `DefaultTextStyle.softWrap` is honoured.
+- `StaggerOrder.center` starts at once on an even number of units. Two words
+  used to wait for more than half the run.
+
+`TextMorph`:
+
+- **A new value mid-flight picks every letter up from where it is.** The value
+  it interrupted used to jump into place first, and the box to its width.
+- It reports a text baseline, has the same height under reduced motion, starts
+  its `intro` from nothing on the first frame, and reads the bold-text setting
+  and the locale.
+
+`TickerText`:
+
+- A turn is the same at every frame rate. The spring is solved rather than
+  stepped, and the first frame counts for as long as it was.
+- A new colour mid-roll no longer snaps the width. It reads the bold-text
+  setting and the locale.
+
+### New
+
+- `TextEffect.nextChange` — how a loop of your own says that it is resting,
+  and until when. Without it an effect is drawn every frame, as before.
+- `KineticText.softWrap`.
+- `paintGlyphsOf(soft: true)`, for glyphs about to be blurred.
+
+### Worth knowing
+
+- A `TextMorph` in a baseline-aligned `Row` now sits on the baseline, where it
+  used to hang from the top of the row.
+- A text with ligatures has fewer units than it had, so its stagger is spread
+  over fewer steps.
+
 ## 1.2.1
 
 - `TickerText` keeps its digits in order when its `anchor` changes on a live

@@ -49,4 +49,6 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      # pub.dev takes points off for a file its formatter would change.
+      - run: dart format --output=none --set-exit-if-changed lib example/lib
       - run: flutter pub publish --dry-run
