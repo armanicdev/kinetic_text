@@ -62,7 +62,7 @@ class GradientInk extends TextEffect {
   final BlendMode blendMode;
 
   @override
-  bool get continuous => flow != null;
+  bool get continuous => flow != null && flow! > Duration.zero;
 
   @override
   bool get motionOnly => false;
@@ -145,7 +145,8 @@ class Tint extends TextEffect {
   @override
   void apply(TextFrame frame, UnitSlice slice) {
     if (slice.isEmpty) return;
-    frame.ink.add(InkPass(units: slice.units, color: color, blendMode: blendMode));
+    frame.ink
+        .add(InkPass(units: slice.units, color: color, blendMode: blendMode));
   }
 
   @override

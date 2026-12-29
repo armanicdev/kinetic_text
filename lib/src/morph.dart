@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import 'drum.dart';
@@ -9,7 +10,9 @@ import 'effect.dart';
 import 'frame.dart';
 import 'internal.dart';
 import 'painter.dart';
+import 'shape_spec.dart';
 import 'shaped_text.dart';
+import 'system_fonts.dart';
 
 /// How a [TextMorph] exchanges the letters that differ. The letters both
 /// texts share stay put (or glide to their new position); only the changed
@@ -130,7 +133,8 @@ class SheenMorph extends MorphStyle {
   /// Null follows [order] in each text's own reading order. An explicit
   /// direction walks the shaped units from left to right or right to left,
   /// including mixed-script text, without changing paragraph direction.
-  /// The colour sequence follows the same sweep, starting with [sheen.first].
+  /// The colour sequence follows the same sweep, starting with the first of
+  /// [sheen].
   final TextDirection? sweepDirection;
 
   /// One colour, or a list flowed along the reading order.
@@ -168,7 +172,8 @@ class SheenMorph extends MorphStyle {
       sameBase(other);
 
   @override
-  int get hashCode => Object.hash(Object.hashAll(sheen), scaleFrom, sweepDirection, baseHash);
+  int get hashCode =>
+      Object.hash(Object.hashAll(sheen), scaleFrom, sweepDirection, baseHash);
 }
 
 /// Leave one way, arrive from the other. See [MorphStyle.slide].
@@ -282,20 +287,27 @@ class FoldMorph extends MorphStyle {
   /// rises to the hinge.
   @override
   void exit(UnitPose pose, double e, double lineHeight, bool up) {
-    final s = math.cos(e * math.pi / 2).clamp(0.02, 1.0);
+    final s = math.cos(e * math.pi / 2).clamp(_edgeOn, 1.0);
     pose.scaleY *= s;
     pose.dy += -(1 - s) * lineHeight / 2;
-    pose.opacity *= 0.55 + 0.45 * s;
+    pose.opacity *= _shade(s);
   }
 
   /// Hinged at the bottom: unfolds up into place.
   @override
   void enter(UnitPose pose, double e, double lineHeight, bool up) {
-    final s = math.sin(e * math.pi / 2).clamp(0.02, 1.0);
+    final s = math.sin(e * math.pi / 2).clamp(_edgeOn, 1.0);
     pose.scaleY *= s;
     pose.dy += (1 - s) * lineHeight / 2;
-    pose.opacity *= 0.55 + 0.45 * s;
+    pose.opacity *= _shade(s);
   }
+
+  static const double _edgeOn = 0.02;
+
+  /// A flap darkens as it turns away, and seen edge-on it is not seen at all:
+  /// a letter that has folded away, or has yet to unfold, leaves no hairline.
+  static double _shade(double s) =>
+      (0.55 + 0.45 * s) * ((s - _edgeOn) / 0.1).clamp(0.0, 1.0);
 
   @override
   bool operator ==(Object other) => other is FoldMorph && sameBase(other);
@@ -375,18 +387,28 @@ class MorphDiff {
 
   /// Diff [from] and [to] by unit text.
   static MorphDiff between(ShapedText from, ShapedText to) {
-    String unitText(ShapedText s, UnitBox u) => s.text.substring(u.start, u.end);
     final a = from.units;
     final b = to.units;
+    bool same(UnitBox x, UnitBox y) {
+      final n = x.end - x.start;
+      if (n != y.end - y.start) return false;
+      for (var i = 0; i < n; i++) {
+        if (from.text.codeUnitAt(x.start + i) !=
+            to.text.codeUnitAt(y.start + i)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     final max = math.min(a.length, b.length);
     var prefix = 0;
-    while (prefix < max && unitText(from, a[prefix]) == unitText(to, b[prefix])) {
+    while (prefix < max && same(a[prefix], b[prefix])) {
       prefix++;
     }
     var suffix = 0;
     while (suffix < max - prefix &&
-        unitText(from, a[a.length - 1 - suffix]) ==
-            unitText(to, b[b.length - 1 - suffix])) {
+        same(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) {
       suffix++;
     }
     return MorphDiff(prefix: prefix, suffix: suffix);
@@ -399,8 +421,13 @@ class MorphDiff {
 /// With [keepShared] false every letter is exchanged.
 /// The box's width eases between the two widths underneath.
 ///
-/// Single-line. Interrupt-safe — a new [text] mid-flight re-points the morph
-/// at the latest value. Reduced motion sets the new text instantly.
+/// Single-line. Interrupt-safe — a new [text] mid-flight picks every letter up
+/// from where it is and re-points the morph at the latest value: no letter
+/// jumps to a value it had not finished arriving at, and the box keeps easing
+/// from the width it has. Reduced motion sets the new text instantly.
+///
+/// Reports a text baseline, so it sits in a baseline-aligned `Row` beside a
+/// [Text], and is its own repaint boundary.
 class TextMorph extends StatefulWidget {
   /// A morphing label showing [text].
   const TextMorph(
@@ -516,59 +543,122 @@ class TextMorph extends StatefulWidget {
 }
 
 class _TextMorphState extends State<TextMorph>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, SystemFontsMixin {
   late final AnimationController _c;
+  bool _reduced = false;
+
+  // The two values, and what was asked of them when they arrived.
   String _from = '';
-  late String _to = widget.text;
   TextStyle? _fromStyle;
   InlineSpan? _fromSpan;
+  late String _to = widget.text;
   late InlineSpan? _toSpan = widget.span;
 
-  ShapedText? _fromShaped;
-  ShapedText? _toShaped;
-  MorphDiff _diff = const MorphDiff(prefix: 0, suffix: 0);
-  bool _up = true;
-  _MorphKey? _key;
-  bool _reduced = false;
+  /// The value on show. Becomes [_leaving] as it is when a new one comes, its
+  /// letters already measured.
+  final _Shaped _shown = _Shaped();
+
+  /// The value on its way out; empty while nothing moves.
+  final _Shaped _leaving = _Shaped();
+
+  /// Mid-flight when the text changed: how each letter of the leaving value
+  /// stood, how wide the box was, and what else was still on the screen.
+  List<UnitPose>? _stances;
+  double? _startWidth;
+  List<_Trace> _traces = const [];
+
+  _MorphPainter? _painter;
 
   @override
   void initState() {
     super.initState();
-    _c = AnimationController(vsync: this, duration: widget.duration)..value = 1;
-    if (widget.intro) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_reduced) _c.forward(from: 0);
-      });
-    } else {
-      _from = _to;
-    }
+    // An intro starts from nothing, on the very first frame.
+    _c = AnimationController(
+      vsync: this,
+      duration: widget.duration,
+      value: widget.intro ? 0 : 1,
+    )..addStatusListener(_onStatus);
+    if (!widget.intro) _from = _to;
   }
+
+  bool _introduced = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _readMotionSetting();
+    if (_introduced) return;
+    _introduced = true;
+    if (_c.value < 1) _c.forward();
+  }
+
+  void _readMotionSetting() {
     _reduced = widget.reduceMotion ??
         MediaQuery.maybeDisableAnimationsOf(context) ??
         false;
-    if (_reduced) _c.value = 1;
+    if (_reduced && _c.value < 1) _c.value = 1;
+  }
+
+  @override
+  void systemFontsDidChange() => setState(() {
+        _shown.clear();
+        _forgetFlight();
+        _painter = null;
+      });
+
+  /// Arrived: the old value is off the screen for good.
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) _forgetFlight();
+  }
+
+  void _forgetFlight() {
+    _leaving.clear();
+    for (final t in _traces) {
+      t.text.dispose();
+    }
+    _traces = const [];
+    _stances = null;
+    _startWidth = null;
   }
 
   @override
   void didUpdateWidget(TextMorph old) {
     super.didUpdateWidget(old);
     _c.duration = widget.duration;
+    _readMotionSetting();
     if (widget.text == _to) {
       // Same words, new styling: restyle in place, no exchange.
       _toSpan = widget.span;
       return;
     }
-    _from = _to;
-    _fromStyle = old.style;
-    _fromSpan = _toSpan;
+    final flying = _c.value < 1 && !_reduced ? _painter : null;
+    var keep = false;
+    if (flying != null) {
+      final p = _c.value;
+      // Cut short with two values on the screen: the one that is more there
+      // is the one that leaves now, and gives its shared letters to the new
+      // value. The other finishes leaving behind it.
+      keep = flying.mostlyLeaving(p);
+      _startWidth = flying.widthAt(p);
+      _stances = flying.stancesAt(p, ofLeaving: keep);
+      final other = keep ? _shown : _leaving;
+      final (kept, gone) = flying.tracesAt(p, ofLeaving: !keep);
+      _traces = kept;
+      for (final t in gone) {
+        t.text.dispose();
+      }
+      other.release();
+    }
+    if (!keep) {
+      _from = _to;
+      _fromStyle = old.style;
+      _fromSpan = _toSpan;
+      _leaving.take(_shown);
+    }
     _to = widget.text;
     _toSpan = widget.span;
     if (_reduced) {
-      _c.value = 1;
+      _forgetFlight();
     } else {
       _c.forward(from: 0);
     }
@@ -577,38 +667,9 @@ class _TextMorphState extends State<TextMorph>
   @override
   void dispose() {
     _c.dispose();
-    _fromShaped?.dispose();
-    _toShaped?.dispose();
+    _shown.clear();
+    _forgetFlight();
     super.dispose();
-  }
-
-  void _shape(_MorphKey key) {
-    _fromShaped?.dispose();
-    _toShaped?.dispose();
-    ShapedText shape(
-            String text, TextStyle style, InlineSpan? rich, TextDirection dir) =>
-        ShapedText.shape(
-          span: rich == null
-              ? TextSpan(text: text, style: style)
-              : TextSpan(style: style, children: [rich]),
-          text: text,
-          direction: dir,
-          unit: widget.unit,
-          scaler: key.scaler,
-          maxLines: 1,
-          strut: key.pin
-              ? StrutStyle.fromTextStyle(style, forceStrutHeight: true)
-              : null,
-        );
-    _fromShaped = shape(_from, key.fromStyle, key.fromSpan, key.fromDirection);
-    _toShaped = shape(_to, key.style, key.toSpan, key.direction);
-    _diff = key.keep
-        ? MorphDiff.between(_fromShaped!, _toShaped!)
-        : const MorphDiff(prefix: 0, suffix: 0);
-    final a = TextMorph.numberIn(_from);
-    final b = TextMorph.numberIn(_to);
-    _up = a == null || b == null ? true : b >= a;
-    _key = key;
   }
 
   /// Where a text reading [dir] sits in the box.
@@ -632,18 +693,23 @@ class _TextMorphState extends State<TextMorph>
     TextDirection directionOf(String text) =>
         widget.textDirection ?? ShapedText.directionOf(text) ?? ambient;
     final direction = directionOf(_to);
-    final fromDirection = directionOf(_from);
-    final defaultText = DefaultTextStyle.of(context);
-    final defaults = defaultText.style;
-    final style = defaults.merge(widget.style);
+    final defaults = DefaultTextStyle.of(context);
+    StrutStyle? strutOf(TextStyle style) => widget.pinLineHeight
+        ? StrutStyle.fromTextStyle(style, forceStrutHeight: true)
+        : null;
     final label = widget.semanticsLabel ?? _to;
     if (_reduced) {
+      // The same line box the morph would have: no shift for having no motion.
+      final style = defaults.style.merge(widget.style);
       final rich = _toSpan;
       return rich == null
           ? Text(
               _to,
               style: style,
+              strutStyle: strutOf(style),
               maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.visible,
               textAlign: widget.textAlign,
               textDirection: direction,
               semanticsLabel: label,
@@ -651,146 +717,264 @@ class _TextMorphState extends State<TextMorph>
           : Text.rich(
               rich,
               style: style,
+              strutStyle: strutOf(style),
               maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.visible,
               textAlign: widget.textAlign,
               textDirection: direction,
               semanticsLabel: label,
             );
     }
-    final scaler = MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
-    final fromStyle = defaults.merge(_fromStyle ?? widget.style);
-    final key = _MorphKey(
-      from: _from,
-      to: _to,
-      style: style,
-      fromStyle: fromStyle,
-      direction: direction,
-      fromDirection: fromDirection,
-      scaler: scaler,
-      unit: widget.unit,
-      pin: widget.pinLineHeight,
-      keep: widget.keepShared,
-      fromSpan: _fromSpan,
-      toSpan: _toSpan,
+    final bold = MediaQuery.boldTextOf(context);
+    final scaler =
+        MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
+    final locale = Localizations.maybeLocaleOf(context);
+    ShapeSpec specOf(String text, TextStyle? own, InlineSpan? rich) {
+      var style = defaults.style.merge(own);
+      if (bold) {
+        style = style.merge(const TextStyle(fontWeight: FontWeight.bold));
+      }
+      return ShapeSpec(
+        span: rich == null
+            ? TextSpan(text: text, style: style)
+            : TextSpan(style: style, children: [rich]),
+        text: text,
+        direction: directionOf(text),
+        unit: widget.unit,
+        scaler: scaler,
+        maxLines: 1,
+        strut: strutOf(style),
+        locale: locale,
+        heightBehavior: defaults.textHeightBehavior,
+      );
+    }
+
+    var stale = _shown.sync(specOf(_to, widget.style, _toSpan));
+    final to = _shown.text!;
+    final ShapedText from;
+    if (_c.value < 1) {
+      stale |=
+          _leaving.sync(specOf(_from, _fromStyle ?? widget.style, _fromSpan));
+      from = _leaving.text!;
+      // Cut into other units since (words for letters, a font with other
+      // ligatures): how the old ones stood says nothing about these.
+      if (_stances != null && _stances!.length != from.units.length) {
+        _stances = null;
+      }
+    } else {
+      from = to; // at rest: one text, never measured letter by letter
+    }
+
+    final painter = _MorphPainter(
+      from: from,
+      to: to,
+      keepShared: widget.keepShared,
+      style: widget.morph,
+      progress: _c,
+      align: _alignFor(direction, defaults.textAlign),
+      fromAlign: _alignFor(directionOf(_from), defaults.textAlign),
+      widthCurve: widget.widthCurve,
+      startWidth: _startWidth,
+      stances: _stances,
+      traces: _traces,
+      stale: stale,
     );
-    if (_toShaped == null || _key != key) _shape(key);
-    final from = _fromShaped!;
-    final to = _toShaped!;
-    final align = _alignFor(direction, defaultText.textAlign);
-    final fromAlign = _alignFor(fromDirection, defaultText.textAlign);
-    final height = math.max(from.height, to.height);
+    final held = _painter;
+    final live = held == null || painter.shouldRepaint(held) ? painter : held;
+    _painter = live;
 
     return Semantics(
       label: label,
       textDirection: direction,
       child: ExcludeSemantics(
-        child: AnimatedBuilder(
-          animation: _c,
-          builder: (context, _) {
-            final p = _c.value;
-            final w = lerp(from.width, to.width, widget.widthCurve.transform(p));
-            return SizedBox(
-              width: w,
-              height: height,
-              child: CustomPaint(
-                size: Size(w, height),
-                painter: _MorphPainter(
-                  from: from,
-                  to: to,
-                  diff: _diff,
-                  style: widget.morph,
-                  progress: _c,
-                  align: align,
-                  fromAlign: fromAlign,
-                  up: _up,
-                ),
-              ),
-            );
-          },
+        child: _MorphBox(
+          painter: live,
+          child: CustomPaint(painter: live),
         ),
       ),
     );
   }
 }
 
-@immutable
-class _MorphKey {
-  const _MorphKey({
-    required this.from,
-    required this.to,
-    required this.style,
-    required this.fromStyle,
-    required this.direction,
-    required this.fromDirection,
-    required this.scaler,
-    required this.unit,
-    required this.pin,
-    required this.keep,
-    this.fromSpan,
-    this.toSpan,
-  });
-  final String from, to;
-  final TextStyle style, fromStyle;
-  final TextDirection direction, fromDirection;
-  final TextScaler scaler;
-  final TextUnit unit;
-  final bool pin;
-  final bool keep;
-  final InlineSpan? fromSpan, toSpan;
+/// A [ShapedText] kept in step with what it was shaped from: shaped again when
+/// the text would be set differently, re-inked when only its colour changed.
+class _Shaped {
+  ShapeSpec? _spec;
+  ShapedText? text;
 
-  @override
-  bool operator ==(Object other) =>
-      other is _MorphKey &&
-      other.from == from &&
-      other.to == to &&
-      other.style == style &&
-      other.fromStyle == fromStyle &&
-      other.direction == direction &&
-      other.fromDirection == fromDirection &&
-      other.scaler == scaler &&
-      other.unit == unit &&
-      other.pin == pin &&
-      other.keep == keep &&
-      other.fromSpan == fromSpan &&
-      other.toSpan == toSpan;
+  /// Follow [next]; true when the picture changed.
+  bool sync(ShapeSpec next) {
+    final held = text;
+    final change =
+        held == null ? RenderComparison.layout : next.compareTo(_spec!);
+    if (change == RenderComparison.identical) return false;
+    _spec = next;
+    if (change == RenderComparison.layout) {
+      held?.dispose();
+      text = next.shape();
+    } else {
+      held!.reink(next.span);
+    }
+    return true;
+  }
 
-  @override
-  int get hashCode =>
-      Object.hash(from, to, style, fromStyle, direction, fromDirection, scaler,
-          unit, pin, keep, fromSpan, toSpan);
+  /// Take over what [other] holds.
+  void take(_Shaped other) {
+    clear();
+    _spec = other._spec;
+    text = other.text;
+    other.release();
+  }
+
+  /// Let go of the text without disposing it: someone else has it now.
+  void release() {
+    text = null;
+    _spec = null;
+  }
+
+  void clear() {
+    text?.dispose();
+    release();
+  }
 }
 
+/// Letters of a value that was on the screen when an exchange was cut short,
+/// and that the next one does not take over: they finish leaving on their own.
+class _Trace {
+  _Trace(this.text, this.units, this.stances, this.align);
+
+  final ShapedText text;
+
+  /// The letters still there.
+  final List<int> units;
+
+  /// How each unit of [text] stood when it was cut short.
+  final List<UnitPose> stances;
+
+  /// Where [text] sits in the box.
+  final Alignment align;
+
+  late final List<UnitPose> poses =
+      List.generate(text.units.length, (_) => UnitPose());
+}
+
+/// The box round a morph: as wide as the exchange has got, laid out again only
+/// when that moves, with the new text's baseline.
+class _MorphBox extends SingleChildRenderObjectWidget {
+  const _MorphBox({required this.painter, required super.child});
+
+  final _MorphPainter painter;
+
+  @override
+  _RenderMorphBox createRenderObject(BuildContext context) =>
+      _RenderMorphBox(painter);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderMorphBox renderObject) {
+    renderObject.painter = painter;
+  }
+}
+
+class _RenderMorphBox extends RenderProxyBox {
+  _RenderMorphBox(this._painter);
+
+  _MorphPainter _painter;
+  set painter(_MorphPainter value) {
+    if (identical(value, _painter)) return;
+    if (attached) _painter.progress.removeListener(_onProgress);
+    _painter = value;
+    if (attached) _painter.progress.addListener(_onProgress);
+    markNeedsLayout();
+  }
+
+  Size _laidOut = Size.zero;
+
+  /// [size], for whoever asks for the baseline: an ancestor in the middle of
+  /// its own layout may not have it read for it.
+  Size _box = Size.zero;
+
+  Size get _wanted =>
+      Size(_painter.widthAt(_painter.progress.value), _painter.height);
+
+  void _onProgress() {
+    if (_wanted != _laidOut) markNeedsLayout();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _painter.progress.addListener(_onProgress);
+  }
+
+  @override
+  void detach() {
+    _painter.progress.removeListener(_onProgress);
+    super.detach();
+  }
+
+  @override
+  bool get isRepaintBoundary => true;
+
+  @override
+  double computeMinIntrinsicWidth(double height) => _wanted.width;
+
+  @override
+  double computeMaxIntrinsicWidth(double height) => _wanted.width;
+
+  @override
+  double computeMinIntrinsicHeight(double width) => _wanted.height;
+
+  @override
+  double computeMaxIntrinsicHeight(double width) => _wanted.height;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) =>
+      constraints.constrain(_wanted);
+
+  @override
+  double? computeDryBaseline(
+          BoxConstraints constraints, TextBaseline baseline) =>
+      _painter.baselineIn(computeDryLayout(constraints), baseline);
+
+  @override
+  double? computeDistanceToActualBaseline(TextBaseline baseline) =>
+      _painter.baselineIn(_box, baseline);
+
+  @override
+  void performLayout() {
+    _laidOut = _wanted;
+    size = _box = constraints.constrain(_laidOut);
+    child!.layout(BoxConstraints.tight(size));
+  }
+}
+
+/// One exchange. Made once and painted every frame of it; made again only when
+/// what is exchanged, or how, changes.
 class _MorphPainter extends CustomPainter {
   _MorphPainter({
     required this.from,
     required this.to,
-    required this.diff,
+    required this.keepShared,
     required this.style,
     required this.progress,
     required this.align,
     required this.fromAlign,
-    required this.up,
-  })  : _fromPoses = List.generate(from.units.length, (_) => UnitPose()),
-        _toPoses = List.generate(to.units.length, (_) => UnitPose()),
-        _fromMid = [
-          for (final u in from.units)
-            if (u.index >= diff.prefix &&
-                u.index < from.units.length - diff.suffix)
-              u.index,
-        ],
-        _toMid = [
-          for (final u in to.units)
-            if (u.index >= diff.prefix && u.index < to.units.length - diff.suffix)
-              u.index,
-        ],
-        super(repaint: progress) {
-    _outRanks = _sweepRanks(from, _fromMid);
-    _inRanks = _sweepRanks(to, _toMid);
-  }
+    required this.widthCurve,
+    required this.startWidth,
+    required this.stances,
+    required this.traces,
+    required this.stale,
+  })  : _fromWidth = startWidth ?? from.width,
+        _toWidth = to.width,
+        height = math.max(from.height, to.height),
+        super(repaint: progress);
 
+  /// The leaving text; [to] itself while nothing moves. Let go of once it has
+  /// left: past the end of the run only the numbers taken from it are good.
   final ShapedText from;
   final ShapedText to;
-  final MorphDiff diff;
+  final bool keepShared;
   final MorphStyle style;
   final Animation<double> progress;
 
@@ -799,15 +983,47 @@ class _MorphPainter extends CustomPainter {
 
   /// Where the old text sits in the box.
   final Alignment fromAlign;
-  final bool up;
+  final Curve widthCurve;
 
-  // Allocated once per painter (per build), reused every frame.
-  final List<UnitPose> _fromPoses;
-  final List<UnitPose> _toPoses;
-  final List<int> _fromMid;
-  final List<int> _toMid;
-  late final List<int> _outRanks;
-  late final List<int> _inRanks;
+  /// How wide the box was when this exchange cut another one short.
+  final double? startWidth;
+
+  /// How each letter of [from] stood when this exchange cut another one short.
+  final List<UnitPose>? stances;
+
+  /// What else was on the screen then, the oldest first.
+  final List<_Trace> traces;
+
+  /// Whether a text was shaped or inked anew since the last painter.
+  final bool stale;
+
+  // Everything below is worked out by the first frame that moves.
+  late final MorphDiff diff = keepShared
+      ? MorphDiff.between(from, to)
+      : const MorphDiff(prefix: 0, suffix: 0);
+
+  /// Which way a numeric exchange turns.
+  late final bool up = () {
+    final a = firstNumberIn(from.text);
+    final b = firstNumberIn(to.text);
+    return a == null || b == null || b >= a;
+  }();
+  late final List<UnitPose> _fromPoses =
+      List.generate(from.units.length, (_) => UnitPose());
+  late final List<UnitPose> _toPoses =
+      List.generate(to.units.length, (_) => UnitPose());
+  late final List<int> _fromMid = _middleOf(from);
+  late final List<int> _toMid = _middleOf(to);
+  late final List<int> _outRanks = _sweepRanks(from, _fromMid);
+  late final List<int> _inRanks = _sweepRanks(to, _toMid);
+  late final List<List<int>> _traceRanks = [
+    for (final t in traces) _sweepRanks(t.text, t.units),
+  ];
+
+  /// The units of [s] the two texts do not share.
+  List<int> _middleOf(ShapedText s) => [
+        for (var i = diff.prefix; i < s.units.length - diff.suffix; i++) i,
+      ];
 
   List<int> _sweepRanks(ShapedText shaped, List<int> indices) {
     final morph = style;
@@ -831,10 +1047,202 @@ class _MorphPainter extends CustomPainter {
     return ranks;
   }
 
+  // --- the box ---------------------------------------------------------------
+
+  final double _fromWidth;
+  final double _toWidth;
+  final double height;
+
+  /// The width of the box at [p].
+  double widthAt(double p) =>
+      p >= 1 ? _toWidth : lerp(_fromWidth, _toWidth, widthCurve.transform(p));
+
+  /// The baseline of the new text in a box of [size].
+  double baselineIn(Size size, TextBaseline baseline) =>
+      _origin(to, size, align).dy + to.baselineOffset(baseline);
+
   static Offset _origin(ShapedText s, Size box, Alignment a) => Offset(
         (box.width - s.width) * (a.x + 1) / 2,
         (box.height - s.height) * (a.y + 1) / 2,
       );
+
+  // --- the letters -----------------------------------------------------------
+
+  double get _lineHeight =>
+      to.lines.isEmpty ? to.height : to.lines.first.height;
+
+  double _outAt(double p) => (p / style.exitEnd).clamp(0.0, 1.0);
+
+  double _inAt(double p) => style.enterStart >= 1
+      ? 0
+      : ((p - style.enterStart) / (1 - style.enterStart)).clamp(0.0, 1.0);
+
+  /// Put the leaving letters where they are at [p]; [glint] is told of every
+  /// sheen on them.
+  void _poseLeaving(double p, void Function(int unit, Color glint)? glint) =>
+      // The new text draws the letters the two share.
+      _exit(p, _fromPoses, _fromMid, _outRanks, stances, glint);
+
+  /// Put [units] on their way out at [p], from their [stances] if they were
+  /// cut short, and every other unit of the text out of sight.
+  void _exit(
+    double p,
+    List<UnitPose> poses,
+    List<int> units,
+    List<int> ranks,
+    List<UnitPose>? stances,
+    void Function(int unit, Color glint)? glint,
+  ) {
+    for (final pose in poses) {
+      pose
+        ..reset()
+        ..opacity = 0;
+    }
+    final outP = _outAt(p);
+    final n = units.length;
+    for (var k = 0; k < n; k++) {
+      final i = units[k];
+      final pose = poses[i];
+      stances == null ? pose.reset() : _copy(stances[i], pose);
+      final local = staggered(outP, ranks[k], n, style.stagger);
+      style.exit(pose, style.exitCurve.transform(local), _lineHeight, up);
+      final g = glint == null ? null : style.glint(local, ranks[k], n);
+      if (g != null) glint!(i, g);
+    }
+  }
+
+  /// Put the new text's letters where they are at [p], in a box of [size]:
+  /// the shared ones glide from where they were, the others arrive.
+  void _poseArriving(
+    double p,
+    Size size,
+    void Function(int unit, Color glint)? glint,
+  ) {
+    for (final pose in _toPoses) {
+      pose.reset();
+    }
+    final n = _toPoses.length;
+    if (n > _toMid.length) {
+      final shift =
+          _origin(from, size, fromAlign).dx - _origin(to, size, align).dx;
+      final rest = 1 - KineticEase.arrive.transform(p);
+      for (var i = 0; i < n; i++) {
+        if (i == diff.prefix) i += _toMid.length;
+        if (i >= n) break;
+        final j = _sharedWith(i);
+        final pose = _toPoses[i];
+        if (stances != null) _soften(stances![j], pose, rest);
+        pose.dx +=
+            (shift + from.units[j].rect.left - to.units[i].rect.left) * rest;
+      }
+    }
+    final inP = _inAt(p);
+    final m = _toMid.length;
+    for (var k = 0; k < m; k++) {
+      final i = _toMid[k];
+      final local = staggered(inP, _inRanks[k], m, style.stagger);
+      style.enter(
+          _toPoses[i], style.enterCurve.transform(local), _lineHeight, up);
+      final g = glint == null ? null : style.glint(local, _inRanks[k], m);
+      if (g != null) glint!(i, g);
+    }
+  }
+
+  /// The unit of [from] that unit [i] of [to] was, for a shared one.
+  int _sharedWith(int i) =>
+      i < diff.prefix ? i : from.units.length - (to.units.length - i);
+
+  static void _copy(UnitPose of, UnitPose into) => into
+    ..dx = of.dx
+    ..dy = of.dy
+    ..scale = of.scale
+    ..scaleY = of.scaleY
+    ..opacity = of.opacity
+    ..blur = of.blur
+    ..rotation = of.rotation
+    ..rotateX = of.rotateX
+    ..rotateY = of.rotateY
+    ..pivot = of.pivot;
+
+  /// What [rest] (1 → 0) leaves of the pose [of] had.
+  static void _soften(UnitPose of, UnitPose into, double rest) => into
+    ..dx = of.dx * rest
+    ..dy = of.dy * rest
+    ..scale = lerp(1, of.scale, rest)
+    ..scaleY = lerp(1, of.scaleY, rest)
+    ..opacity = lerp(1, of.opacity, rest)
+    ..blur = of.blur * rest
+    ..rotation = of.rotation * rest
+    ..rotateX = of.rotateX * rest
+    ..rotateY = of.rotateY * rest
+    ..pivot = of.pivot;
+
+  // --- being cut short -------------------------------------------------------
+
+  /// Whether, at [p], what is leaving is still more there than what is
+  /// arriving.
+  bool mostlyLeaving(double p) {
+    if (_fromMid.isEmpty || _toMid.isEmpty) return false;
+    _poseLeaving(p, null);
+    _poseArriving(p, Size(widthAt(p), height), null);
+    double presence(List<UnitPose> poses, List<int> of) =>
+        of.fold<double>(0, (sum, i) => sum + poses[i].opacity) / of.length;
+    return presence(_fromPoses, _fromMid) > presence(_toPoses, _toMid);
+  }
+
+  /// How every letter of one of the two texts stands at [p]: [from], or [to].
+  List<UnitPose> stancesAt(double p, {required bool ofLeaving}) {
+    final size = Size(widthAt(p), height);
+    _poseArriving(p, size, null);
+    if (!ofLeaving) return _toPoses;
+    _poseLeaving(p, null);
+    // The shared letters are drawn as the new text's: seen from the old one.
+    final shift =
+        _origin(to, size, align).dx - _origin(from, size, fromAlign).dx;
+    for (var i = 0; i < _toPoses.length; i++) {
+      if (i == diff.prefix) i += _toMid.length;
+      if (i >= _toPoses.length) break;
+      final j = _sharedWith(i);
+      _copy(_toPoses[i], _fromPoses[j]);
+      _fromPoses[j].dx +=
+          shift + to.units[i].rect.left - from.units[j].rect.left;
+    }
+    return _fromPoses;
+  }
+
+  /// What the next exchange has to see out besides its own leaving text, once
+  /// [stancesAt] has said how that stands: the traces this one was seeing out,
+  /// and the letters of [from], or [to], that are not shared. Then the traces
+  /// there is nothing left of.
+  (List<_Trace>, List<_Trace>) tracesAt(double p, {required bool ofLeaving}) {
+    final all = <_Trace>[];
+    for (var i = 0; i < traces.length; i++) {
+      final t = traces[i];
+      _exit(p, t.poses, t.units, _traceRanks[i], t.stances, null);
+      all.add(_Trace(t.text, t.units, t.poses, t.align));
+    }
+    if (ofLeaving) {
+      _poseLeaving(p, null);
+      all.add(_Trace(from, _fromMid, _fromPoses, fromAlign));
+    } else {
+      all.add(_Trace(to, _toMid, _toPoses, align));
+    }
+    bool there(_Trace t) => t.units.any((u) => t.stances[u].opacity > 0.02);
+    final kept = all.where(there).toList();
+    // A label that changes every frame: the oldest are the faintest.
+    while (kept.length > _mostTraces) {
+      kept.removeAt(0);
+    }
+    return (
+      kept,
+      [
+        for (final t in all)
+          if (!kept.contains(t)) t
+      ]
+    );
+  }
+
+  static const int _mostTraces = 3;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -844,76 +1252,43 @@ class _MorphPainter extends CustomPainter {
       to.painter.paint(canvas, toOrigin);
       return;
     }
-    final fromOrigin = _origin(from, size, fromAlign);
-    final outP = (p / style.exitEnd).clamp(0.0, 1.0);
-    final inP = ((p - style.enterStart) / (1 - style.enterStart)).clamp(0.0, 1.0);
-    final settle = KineticEase.arrive.transform(p);
-    final lineH = to.lines.isEmpty ? to.height : to.lines.first.height;
+    TextFrame frameOf(ShapedText s, List<UnitPose> poses) =>
+        TextFrame(shaped: s, progress: p, time: 0, poses: poses);
+    void Function(int, Color) glintsOf(TextFrame frame) =>
+        (unit, color) => frame.ink.add(InkPass(
+              units: [unit],
+              color: color,
+              blendMode: BlendMode.srcATop,
+            ));
 
-    // FROM — only its changed middle is drawn, leaving.
-    for (final pose in _fromPoses) {
-      pose.reset();
+    for (var i = 0; i < traces.length; i++) {
+      final t = traces[i];
+      _exit(p, t.poses, t.units, _traceRanks[i], t.stances, null);
+      paintGlyphs(canvas, frameOf(t.text, t.poses),
+          origin: _origin(t.text, size, t.align));
     }
-    final fromFrame =
-        TextFrame(shaped: from, progress: p, time: 0, poses: _fromPoses);
-    for (final u in from.units) {
-      final i = u.index;
-      if (i < diff.prefix || i >= from.units.length - diff.suffix) {
-        _fromPoses[i].opacity = 0; // the TO painter draws the shared letters
-      }
+    if (_fromMid.isNotEmpty) {
+      final frame = frameOf(from, _fromPoses);
+      _poseLeaving(p, glintsOf(frame));
+      paintGlyphs(canvas, frame, origin: _origin(from, size, fromAlign));
     }
-    final nOut = _fromMid.length;
-    for (var k = 0; k < nOut; k++) {
-      final i = _fromMid[k];
-      final local = staggered(outP, _outRanks[k], nOut, style.stagger);
-      final e = style.exitCurve.transform(local);
-      style.exit(_fromPoses[i], e, lineH, up);
-      final g = style.glint(local, _outRanks[k], nOut);
-      if (g != null) {
-        fromFrame.ink.add(InkPass(units: [i], color: g, blendMode: BlendMode.srcATop));
-      }
-    }
-
-    // TO — shared letters glide from where they were; the middle arrives.
-    for (final pose in _toPoses) {
-      pose.reset();
-    }
-    final toFrame = TextFrame(shaped: to, progress: p, time: 0, poses: _toPoses);
-    for (final u in to.units) {
-      final i = u.index;
-      final inPrefix = i < diff.prefix;
-      final inSuffix = i >= to.units.length - diff.suffix;
-      if (!inPrefix && !inSuffix) continue;
-      final fromU = inPrefix
-          ? from.units[i]
-          : from.units[from.units.length - (to.units.length - i)];
-      final fromX = fromOrigin.dx + fromU.rect.left;
-      final toX = toOrigin.dx + u.rect.left;
-      _toPoses[i].dx = (fromX - toX) * (1 - settle);
-    }
-    final nIn = _toMid.length;
-    for (var k = 0; k < nIn; k++) {
-      final i = _toMid[k];
-      final local = staggered(inP, _inRanks[k], nIn, style.stagger);
-      final e = style.enterCurve.transform(local);
-      style.enter(_toPoses[i], e, lineH, up);
-      final g = style.glint(local, _inRanks[k], nIn);
-      if (g != null) {
-        toFrame.ink.add(InkPass(units: [i], color: g, blendMode: BlendMode.srcATop));
-      }
-    }
-
-    if (nOut > 0) paintGlyphs(canvas, fromFrame, origin: fromOrigin);
-    paintGlyphs(canvas, toFrame, origin: toOrigin);
+    final frame = frameOf(to, _toPoses);
+    _poseArriving(p, size, glintsOf(frame));
+    paintGlyphs(canvas, frame, origin: toOrigin);
   }
 
   @override
   bool shouldRepaint(_MorphPainter oldDelegate) =>
+      stale ||
       oldDelegate.from != from ||
       oldDelegate.to != to ||
+      oldDelegate.keepShared != keepShared ||
       oldDelegate.progress != progress ||
       oldDelegate.style != style ||
       oldDelegate.align != align ||
       oldDelegate.fromAlign != fromAlign ||
-      oldDelegate.up != up;
+      oldDelegate.widthCurve != widthCurve ||
+      oldDelegate.startWidth != startWidth ||
+      !identical(oldDelegate.stances, stances) ||
+      !identical(oldDelegate.traces, traces);
 }

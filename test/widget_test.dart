@@ -476,8 +476,14 @@ void _newEffectTests() {
       Flicker(),
     ]) {
       await tester.pumpWidget(host(KineticText('Live now', effects: [effect])));
-      await tester.pump(const Duration(milliseconds: 40));
-      expect(tester.binding.transientCallbackCount, greaterThan(0), reason: '$effect loops');
+      // It may be resting just now — a flicker mostly is — and then it wakes
+      // by itself.
+      var ticking = 0;
+      for (var i = 0; i < 70 && ticking == 0; i++) {
+        await tester.pump(const Duration(milliseconds: 40));
+        ticking = tester.binding.transientCallbackCount;
+      }
+      expect(ticking, greaterThan(0), reason: '$effect loops');
       for (var i = 0; i < 8; i++) {
         await tester.pump(const Duration(milliseconds: 330));
         expect(tester.takeException(), isNull, reason: '$effect');

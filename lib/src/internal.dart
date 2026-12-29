@@ -2,9 +2,52 @@
 // barrel: `lerpDouble` would collide with the one `package:flutter/painting`
 // re-exports from dart:ui, and the rest are implementation detail.
 import 'dart:math' as math;
+import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
 
 /// 2π.
 const double tau = 2 * math.pi;
+
+/// Keep the text just drawn into the current layer whole, and one: [box] is
+/// its line box, [lineHeight] the height of its line.
+///
+/// One sliver down the middle, far too faint to change a pixel, against two
+/// liberties a renderer takes with a layer that holds nothing but text:
+///
+/// * A layer is cropped to the outlines of its glyphs, but where the font
+///   engine hints, a letter is drawn up to a pixel above or below its
+///   outline. The top of an `o` was shaved off for as long as it moved, and
+///   grew back as it landed. The sliver makes the layer as tall as the line
+///   and its deepest tails.
+/// * On the web a translucent layer round one run of text is folded into the
+///   text: each glyph is then blended by itself, and every join of a cursive
+///   word shows as a darker tick. A layer that holds two things is kept.
+void holdWhole(Canvas canvas, Rect box, double lineHeight) {
+  if (!_needsHolding) return;
+  final x = box.center.dx;
+  final margin = lineHeight * 0.3;
+  canvas.drawRect(
+    Rect.fromLTRB(x, box.top - margin, x + 0.5, box.bottom + margin),
+    _faint,
+  );
+}
+
+/// Apple's own font engine never hints, and its layers are never folded.
+final bool _needsHolding = kIsWeb ||
+    (defaultTargetPlatform != TargetPlatform.iOS &&
+        defaultTargetPlatform != TargetPlatform.macOS);
+
+/// The web keeps colours in eight bits, and drops a draw that rounds to clear:
+/// there it is the least that does not.
+final Paint _faint = Paint()
+  ..blendMode = BlendMode.srcATop
+  ..color = const Color.from(
+    alpha: kIsWeb ? 1 / 255 : 1e-4,
+    red: 0.5,
+    green: 0.5,
+    blue: 0.5,
+  );
 
 /// Linear interpolation without dart:ui's nullable signature.
 double lerp(double a, double b, double t) => a + (b - a) * t;

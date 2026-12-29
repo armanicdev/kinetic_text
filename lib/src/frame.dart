@@ -100,7 +100,8 @@ class InkPass {
     this.bounds,
     this.blendMode = BlendMode.srcIn,
     this.textDirection,
-  }) : assert(color != null || gradient != null, 'an ink pass needs a colour or a gradient');
+  }) : assert(color != null || gradient != null,
+            'an ink pass needs a colour or a gradient');
 
   /// Which units the pass recolours. Null = the whole text in one draw, the
   /// cheapest path.
@@ -138,16 +139,23 @@ class TextFrame {
   /// [poses].
   TextFrame({
     required this.shaped,
-    required this.progress,
+    required double progress,
     required this.time,
     required List<UnitPose> poses,
-  }) : _poses = poses; // ignore: prefer_initializing_formals
+  })  : _progress = progress,
+        _poses = poses;
 
   /// The shaped paragraph.
   final ShapedText shaped;
 
   /// The one-shot progress, 0 → 1, of the reveal the host is playing.
-  final double progress;
+  double get progress {
+    _progressRead = true;
+    return _progress;
+  }
+
+  final double _progress;
+  bool _progressRead = false;
 
   /// Seconds since the host mounted — the clock of every loop.
   final double time;
@@ -192,4 +200,12 @@ class TextFrame {
     }
     return false;
   }
+}
+
+/// What the host asks of a painted frame. Hidden from the package's exports.
+extension TextFrameInternals on TextFrame {
+  /// Whether anything read [TextFrame.progress] while this frame was composed
+  /// and painted. When nothing did, playing the run on cannot change the
+  /// picture, and the host need not paint it again.
+  bool get readsProgress => _progressRead;
 }

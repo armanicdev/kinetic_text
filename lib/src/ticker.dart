@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
@@ -8,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'drum.dart';
 import 'internal.dart';
 import 'morph.dart' show MorphStyle, TextMorph;
+import 'system_fonts.dart';
 
 /// Which physical edge a [TickerText] keys its character slots from.
 ///
@@ -46,8 +48,8 @@ enum RollDirection {
 /// where it is with the speed it has: no reset, no stutter, and a digit
 /// spins through the digits in between. Digits ride the 0–9 ring the shorter
 /// way round; any other character turns one step from the old glyph to the
-/// new. The motion is frame-rate independent (the spring is integrated on
-/// real dt). A fast glyph smears along its travel ([motionBlur]), and the
+/// new. The motion is the same at every frame rate (the spring is solved, not
+/// stepped). A fast glyph smears along its travel ([motionBlur]), and the
 /// slots set off one after another from the [anchor] edge ([stagger]), a
 /// carry rippling up the figure. Glyphs foreshorten and dim as they curve
 /// over the drum and are gone past its window — no clip, no ghost. The
@@ -119,36 +121,27 @@ class TickerText extends StatefulWidget {
   State<TickerText> createState() => _TickerTextState();
 }
 
-/// One character slot: its ring of glyphs, a continuous wheel position along
-/// that ring, and a presence alpha.
+/// One character slot: a continuous wheel, the glyphs at its positions, and a
+/// presence alpha.
 class _Slot {
-  _Slot.digit(int d, this.zero)
-      : ring = _ringOf(zero),
-        isDigit = true,
+  _Slot.digit(int d, int this.zero)
+      : _glyphs = const [],
         wheel = d.toDouble(),
         wheelTo = d.toDouble();
 
   _Slot.glyph(String g)
-      : ring = [g],
-        isDigit = false,
-        zero = 0,
+      : zero = null,
+        _glyphs = [g],
         wheel = 0,
         wheelTo = 0;
 
-  static final Map<int, List<String>> _rings = {};
+  /// The code point of this slot's zero — which script's digits it turns — or
+  /// null for any other character.
+  final int? zero;
 
-  /// The ten digits that start at code point [zero].
-  static List<String> _ringOf(int zero) => _rings.putIfAbsent(
-        zero,
-        () => List.unmodifiable(
-            [for (var d = 0; d < 10; d++) String.fromCharCode(zero + d)]),
-      );
+  /// The glyphs of a wheel that turns no digits, from position 0 up.
+  List<String> _glyphs;
 
-  List<String> ring;
-  final bool isDigit;
-
-  /// The code point of this slot's zero — which script's digits it turns.
-  final int zero;
   double wheel;
   double wheelTo;
 
@@ -160,22 +153,97 @@ class _Slot {
   double alpha = 1;
   double alphaTo = 1;
 
-  /// The glyph the slot shows when settled.
-  String get target => ring[_mod(wheelTo.round(), ring.length)];
+  bool get isDigit => zero != null;
 
-  /// The width of the slot: the target glyph's, or the digit column.
-  static int _mod(int a, int n) => ((a % n) + n) % n;
+  static final Map<int, List<String>> _rings = {};
+
+  /// The glyph at [position]: digits go round and round, any other wheel is
+  /// bare past its ends.
+  String? glyphAt(int position) {
+    final z = zero;
+    if (z != null) {
+      final ring = _rings[z] ??=
+          List.generate(10, (d) => String.fromCharCode(z + d), growable: false);
+      return ring[position % 10];
+    }
+    return position >= 0 && position < _glyphs.length
+        ? _glyphs[position]
+        : null;
+  }
+
+  /// The glyph the slot shows when settled.
+  String get target => glyphAt(wheelTo.round())!;
+
+  /// Turn one step on, up or down, to [ch]: past the glyph the wheel is
+  /// heading for, and past the one it is showing.
+  void turnTo(String ch, {required bool up}) {
+    if (up) {
+      final next = math.max(wheel, wheelTo).round() + 1;
+      while (_glyphs.length <= next) {
+        _glyphs.add(ch);
+      }
+      _glyphs[next] = ch;
+      wheelTo = next.toDouble();
+      return;
+    }
+    var next = math.min(wheel, wheelTo).round() - 1;
+    while (next < 0) {
+      _glyphs.insert(0, ch);
+      wheel += 1;
+      next += 1;
+    }
+    _glyphs[next] = ch;
+    wheelTo = next.toDouble();
+  }
+
+  /// Come to rest, and forget the way here: a label that changes all day
+  /// carries one glyph a slot, not every glyph it ever showed.
+  void rest() {
+    velocity = 0;
+    if (isDigit) {
+      wheelTo %= 10;
+    } else if (_glyphs.length > 1) {
+      _glyphs = [target];
+      wheelTo = 0;
+    }
+    wheel = wheelTo;
+  }
+}
+
+/// A damped spring over one step of time, solved exactly. Where a wheel gets
+/// to does not depend on how the time was cut into frames, and a long gap (a
+/// dropped frame, a tab left in the background) costs no more than a short one.
+class _Spring {
+  /// A spring of natural frequency [omega] and damping ratio [zeta] < 1, over
+  /// [dt] seconds.
+  _Spring(double omega, double zeta, double dt) {
+    final damped = omega * math.sqrt(1 - zeta * zeta);
+    final decay = math.exp(-zeta * omega * dt);
+    final c = decay * math.cos(damped * dt);
+    final s = decay * math.sin(damped * dt) / damped;
+    _xx = c + zeta * omega * s;
+    _xv = s;
+    _vx = -omega * omega * s;
+    _vv = c - zeta * omega * s;
+  }
+
+  late final double _xx, _xv, _vx, _vv;
+
+  void advance(_Slot s) {
+    final x = s.wheel - s.wheelTo;
+    final v = s.velocity;
+    s.wheel = s.wheelTo + _xx * x + _xv * v;
+    s.velocity = _vx * x + _vv * v;
+  }
 }
 
 class _TickerTextState extends State<TickerText>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, SystemFontsMixin {
   final _TickerModel _model = _TickerModel();
   late final Ticker _ticker;
   Duration _last = Duration.zero;
   String _displayed = '';
   bool _reduced = false;
-  TextStyle? _resolvedStyle;
-  TextScaler _scaler = TextScaler.noScaling;
 
   double get _seconds => math.max(widget.duration.inMicroseconds / 1e6, 0.05);
 
@@ -198,10 +266,14 @@ class _TickerTextState extends State<TickerText>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _resolve();
+    _readMotionSetting();
+  }
+
+  void _readMotionSetting() {
     _reduced = widget.reduceMotion ??
         MediaQuery.maybeDisableAnimationsOf(context) ??
         false;
-    _resolve();
     if (_reduced) _settleNow();
   }
 
@@ -209,6 +281,7 @@ class _TickerTextState extends State<TickerText>
   void didUpdateWidget(TickerText old) {
     super.didUpdateWidget(old);
     _resolve();
+    _readMotionSetting();
     if (widget.anchor != old.anchor) {
       // A different keying: rebuild the slots from scratch, no roll, and
       // paint them from the new edge too. The slots were keyed by the new
@@ -222,23 +295,37 @@ class _TickerTextState extends State<TickerText>
     }
   }
 
-  /// Re-read style and scale; re-measure when either changed.
+  @override
+  void systemFontsDidChange() {
+    _model.forgetMetrics();
+    _resolve();
+  }
+
+  /// Re-read the style and everything else a glyph is set from; re-measure
+  /// when any of it changed. A new colour is only that: the wheels and the
+  /// width carry on as they were.
   void _resolve() {
-    final style = DefaultTextStyle.of(context).style.merge(widget.style);
-    final scaler = MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
-    final changed = style != _resolvedStyle || scaler != _scaler;
-    _resolvedStyle = style;
-    _scaler = scaler;
-    if (changed) {
-      _model.restyle(style, scaler, widget.anchor);
-      if (_displayed.isEmpty) {
-        _retarget(widget.text, animate: false);
-      } else {
-        _model.widthTo = _model.measure(_model.slots);
-        _model.width = _model.widthTo;
-        _model.repaint.tick();
-      }
+    var style = DefaultTextStyle.of(context).style.merge(widget.style);
+    if (MediaQuery.boldTextOf(context)) {
+      style = style.merge(const TextStyle(fontWeight: FontWeight.bold));
     }
+    final change = _model.restyle(
+      style,
+      MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling,
+      Localizations.maybeLocaleOf(context),
+    );
+    if (change == RenderComparison.identical) return;
+    if (_displayed.isEmpty) {
+      _model.anchor = widget.anchor;
+      _retarget(widget.text, animate: false);
+      return;
+    }
+    if (change == RenderComparison.layout) {
+      _model.widthTo = _model.measure(
+          _model.slots.values.where((s) => s.alphaTo > 0).map((s) => s.target));
+      _model.width = _model.widthTo;
+    }
+    _model.repaint.tick();
   }
 
   @override
@@ -268,7 +355,7 @@ class _TickerTextState extends State<TickerText>
     _displayed = value;
     final target = _parse(value);
     final slots = _model.slots;
-    final before = {for (final e in slots.entries) e.key: e.value.wheelTo};
+    final before = {for (final e in slots.entries) e.key: e.value.target};
     final live = {...slots.keys, ...target.keys};
     for (final q in live) {
       final ch = target[q];
@@ -283,33 +370,17 @@ class _TickerTextState extends State<TickerText>
         continue;
       }
       slot.alphaTo = 1;
-      if (d != null && slot.isDigit && slot.zero == d.$2) {
+      if (d != null && slot.zero == d.$2) {
         slot.wheelTo = _nearest(slot.wheel, d.$1);
       } else if (d == null && !slot.isDigit) {
-        if (slot.target != ch) {
-          // Extend the ring past the current target and turn one step.
-          final at = slot.wheelTo.round();
-          final next = at + (up ? 1 : -1);
-          if (next >= 0) {
-            while (slot.ring.length <= next) {
-              slot.ring.add(ch);
-            }
-            slot.ring[next] = ch;
-          } else {
-            slot.ring.insert(0, ch);
-            slot.wheel += 1;
-            slot.wheelTo = 0;
-            continue;
-          }
-          slot.wheelTo = next.toDouble();
-        }
+        if (slot.target != ch) slot.turnTo(ch, up: up);
       } else {
         // Digit ↔ non-digit, or another script's digits: a fresh slot,
         // cross-faded.
         slots[q] = _enter(ch, d, up: up, animate: animate);
       }
     }
-    _model.widthTo = _model.measure(target);
+    _model.widthTo = _model.measure(target.values);
     if (!animate) {
       _settleNow();
       return;
@@ -322,7 +393,7 @@ class _TickerTextState extends State<TickerText>
       final keys = slots.keys.toList()..sort();
       for (final q in keys) {
         final s = slots[q]!;
-        if (before[q] == s.wheelTo) continue;
+        if (before[q] == s.target) continue;
         final resting = s.velocity.abs() < 0.05 && s.delay <= 0;
         if (resting) s.delay = rank * step;
         rank++;
@@ -337,7 +408,9 @@ class _TickerTextState extends State<TickerText>
   /// A new slot for [ch]. A new digit arrives one step back on its wheel
   /// and rolls in the way the figure turns as it fades in; anything else
   /// fades in where it stands.
-  static _Slot _enter(String ch, (int, int)? d, {
+  static _Slot _enter(
+    String ch,
+    (int, int)? d, {
     required bool up,
     required bool animate,
   }) {
@@ -355,39 +428,32 @@ class _TickerTextState extends State<TickerText>
   }
 
   void _onTick(Duration elapsed) {
-    final dt = _last == Duration.zero
-        ? 1 / 60
-        : (elapsed - _last).inMicroseconds / 1e6;
+    // Real time since the last frame — nothing on the first, if the roll
+    // started between two.
+    final dt = (elapsed - _last).inMicroseconds / 1e6;
     _last = elapsed;
-    final f = 1 - math.exp(-dt / _tau);
-    final omega = _omega;
+    final fade = 1 - math.exp(-dt / _tau);
+    final spring = _Spring(_omega, _zeta, dt);
     var moving = false;
     final gone = <int>[];
     for (final entry in _model.slots.entries) {
       final s = entry.value;
-      var run = dt;
+      var turn = spring;
+      var fr = fade;
       if (s.delay > 0) {
         // Waiting its turn: the wheel and its fade both hold.
-        s.delay -= dt;
         moving = true;
+        s.delay -= dt;
         if (s.delay > 0) continue;
-        run = -s.delay;
+        final run = -s.delay; // what is left of this frame
         s.delay = 0;
+        turn = _Spring(_omega, _zeta, run);
+        fr = 1 - math.exp(-run / _tau);
       }
-      final fr = run == dt ? f : 1 - math.exp(-run / _tau);
       if ((s.wheelTo - s.wheel).abs() < 0.0006 && s.velocity.abs() < 0.01) {
-        s.wheel = s.wheelTo;
-        s.velocity = 0;
+        s.rest();
       } else {
-        // Semi-implicit Euler in short substeps: stable at any frame rate.
-        final n = (run * 240).ceil();
-        final h = n == 0 ? 0.0 : run / n;
-        for (var i = 0; i < n; i++) {
-          final a = omega * omega * (s.wheelTo - s.wheel) -
-              2 * _zeta * omega * s.velocity;
-          s.velocity += a * h;
-          s.wheel += s.velocity * h;
-        }
+        turn.advance(s);
         moving = true;
       }
       if ((s.alphaTo - s.alpha).abs() < 0.004) {
@@ -404,7 +470,7 @@ class _TickerTextState extends State<TickerText>
     if ((_model.widthTo - _model.width).abs() < 0.05) {
       _model.width = _model.widthTo;
     } else {
-      _model.width += (_model.widthTo - _model.width) * f;
+      _model.width += (_model.widthTo - _model.width) * fade;
       moving = true;
     }
     _model.repaint.tick();
@@ -417,9 +483,7 @@ class _TickerTextState extends State<TickerText>
   void _settleNow() {
     final gone = <int>[];
     for (final entry in _model.slots.entries) {
-      final s = entry.value;
-      s.wheel = s.wheelTo;
-      s.velocity = 0;
+      final s = entry.value..rest();
       s.delay = 0;
       if (s.alphaTo == 0) {
         gone.add(entry.key);
@@ -437,12 +501,8 @@ class _TickerTextState extends State<TickerText>
 
   /// The value and the zero code point of a digit [ch], or null.
   static (int, int)? _digitOf(String ch) {
-    if (ch.length != 1) return null;
-    final c = ch.codeUnitAt(0);
-    for (final zero in _TickerModel.zeros) {
-      if (c >= zero && c <= zero + 9) return (c - zero, zero);
-    }
-    return null;
+    final zero = _TickerModel.zeroOf(ch);
+    return zero == null ? null : (ch.codeUnitAt(0) - zero, zero);
   }
 
   /// Slot index → character, keyed from the anchor edge.
@@ -480,12 +540,23 @@ class _TickerModel {
   double width = 0;
   double widthTo = 0;
   double height = 0;
-  double baseline = 0;
   TickerAnchor anchor = TickerAnchor.right;
+  final Map<TextBaseline, double> _baselines = {};
 
   /// The zeros of the digit scripts that turn on a ring: Western,
   /// Arabic-Indic, Extended Arabic-Indic (Persian, Urdu).
   static const List<int> zeros = [0x30, 0x660, 0x6F0];
+
+  /// The zero of the script the digit [ch] belongs to; null for any other
+  /// character.
+  static int? zeroOf(String ch) {
+    if (ch.length != 1) return null;
+    final c = ch.codeUnitAt(0);
+    for (final zero in zeros) {
+      if (c >= zero && c <= zero + 9) return zero;
+    }
+    return null;
+  }
 
   /// Per digit script, the widest of its ten digits — every digit slot of
   /// that script is this wide, so a turning column never jitters.
@@ -493,74 +564,72 @@ class _TickerModel {
 
   TextStyle? _style;
   TextScaler _scaler = TextScaler.noScaling;
+  Locale? _locale;
   final Map<String, TextPainter> _glyphs = {};
-  final Map<String, double> _widths = {};
 
-  void restyle(TextStyle style, TextScaler scaler, TickerAnchor anchor) {
-    this.anchor = anchor;
-    if (style == _style && scaler == _scaler) return;
+  /// Set glyphs in [style] from now on. Tells how much that changed: nothing,
+  /// only their paint, or their size.
+  RenderComparison restyle(TextStyle style, TextScaler scaler, Locale? locale) {
+    final held = _style;
+    final change = held == null || scaler != _scaler || locale != _locale
+        ? RenderComparison.layout
+        : held.compareTo(style);
+    if (change == RenderComparison.identical) return change;
     _style = style;
     _scaler = scaler;
+    _locale = locale;
+    if (change != RenderComparison.layout) {
+      for (final MapEntry(key: ch, value: p) in _glyphs.entries) {
+        p.text = TextSpan(text: ch, style: style);
+      }
+      return change;
+    }
+    _dropGlyphs();
+    _digitWidths.clear();
+    final probe = _set('0');
+    height = probe.height;
+    for (final b in TextBaseline.values) {
+      _baselines[b] = probe.computeDistanceToActualBaseline(b);
+    }
+    probe.dispose();
+    return change;
+  }
+
+  /// Measure everything again at the next [restyle], whatever it says.
+  void forgetMetrics() => _style = null;
+
+  double baselineOf(TextBaseline baseline) => _baselines[baseline] ?? 0;
+
+  TextPainter _set(String ch) => TextPainter(
+        text: TextSpan(text: ch, style: _style),
+        textDirection: TextDirection.ltr,
+        textScaler: _scaler,
+        locale: _locale,
+      )..layout();
+
+  TextPainter glyph(String ch) => _glyphs[ch] ??= _set(ch);
+
+  /// The width of the slot that shows [ch]: its own, or the digit column's.
+  double slotWidth(String ch) {
+    final zero = zeroOf(ch);
+    if (zero == null) return glyph(ch).width;
+    return _digitWidths[zero] ??= Iterable<int>.generate(10).fold(
+        0.0, (w, d) => math.max(w, glyph(String.fromCharCode(zero + d)).width));
+  }
+
+  /// The settled width of [glyphs].
+  double measure(Iterable<String> glyphs) =>
+      glyphs.fold(0, (w, ch) => w + slotWidth(ch));
+
+  void _dropGlyphs() {
     for (final p in _glyphs.values) {
       p.dispose();
     }
     _glyphs.clear();
-    _widths.clear();
-    _digitWidths.clear();
-    final probe = TextPainter(
-      text: TextSpan(text: '0', style: style),
-      textDirection: TextDirection.ltr,
-      textScaler: scaler,
-    )..layout();
-    height = probe.height;
-    baseline = probe.computeDistanceToActualBaseline(TextBaseline.alphabetic);
-    probe.dispose();
-  }
-
-  double _digitWidth(int zero) => _digitWidths.putIfAbsent(zero, () {
-        var w = 0.0;
-        for (var d = 0; d <= 9; d++) {
-          w = math.max(w, widthOf(String.fromCharCode(zero + d)));
-        }
-        return w;
-      });
-
-  TextPainter glyph(String ch) => _glyphs.putIfAbsent(
-        ch,
-        () => TextPainter(
-          text: TextSpan(text: ch, style: _style),
-          textDirection: TextDirection.ltr,
-          textScaler: _scaler,
-        )..layout(),
-      );
-
-  double widthOf(String ch) =>
-      _widths.putIfAbsent(ch, () => glyph(ch).width);
-
-  double slotWidth(String ch) {
-    if (ch.length == 1) {
-      final c = ch.codeUnitAt(0);
-      for (final zero in zeros) {
-        if (c >= zero && c <= zero + 9) return _digitWidth(zero);
-      }
-    }
-    return widthOf(ch);
-  }
-
-  /// The settled width of [chars] (slot → glyph).
-  double measure(Map<int, Object> chars) {
-    var w = 0.0;
-    for (final v in chars.values) {
-      w += slotWidth(v is _Slot ? v.target : v as String);
-    }
-    return w;
   }
 
   void dispose() {
-    for (final p in _glyphs.values) {
-      p.dispose();
-    }
-    _glyphs.clear();
+    _dropGlyphs();
     repaint.dispose();
   }
 }
@@ -582,7 +651,8 @@ class _TickerRenderWidget extends LeafRenderObjectWidget {
       _RenderTickerText(model, label, textDirection)..motionBlur = motionBlur;
 
   @override
-  void updateRenderObject(BuildContext context, _RenderTickerText renderObject) {
+  void updateRenderObject(
+      BuildContext context, _RenderTickerText renderObject) {
     renderObject
       ..label = label
       ..textDirection = textDirection
@@ -663,12 +733,13 @@ class _RenderTickerText extends RenderBox {
       constraints.constrain(_contentSize);
 
   @override
-  double? computeDryBaseline(BoxConstraints constraints, TextBaseline baseline) =>
-      _model.baseline;
+  double? computeDryBaseline(
+          BoxConstraints constraints, TextBaseline baseline) =>
+      _model.baselineOf(baseline);
 
   @override
   double? computeDistanceToActualBaseline(TextBaseline baseline) =>
-      _model.baseline;
+      _model.baselineOf(baseline);
 
   @override
   void performLayout() {
@@ -679,29 +750,19 @@ class _RenderTickerText extends RenderBox {
   @override
   void paint(PaintingContext context, Offset offset) {
     final m = _model;
-    if (m.slots.isEmpty) return;
     final canvas = context.canvas;
-    var maxKey = 0;
-    for (final q in m.slots.keys) {
-      if (q > maxKey) maxKey = q;
-    }
-    final n = maxKey + 1;
-    // Cumulative distance from the anchor edge to each slot's near edge.
-    final dist = List<double>.filled(n + 1, 0);
-    for (var q = 0; q < n; q++) {
-      final s = m.slots[q];
-      dist[q + 1] = dist[q] + (s == null ? 0 : m.slotWidth(s.target));
-    }
-    for (var q = 0; q < n; q++) {
-      final s = m.slots[q];
-      if (s == null) continue;
-      final a = s.alpha.clamp(0.0, 1.0);
-      if (a <= 0.01) continue;
+    final keys = m.slots.keys.toList()..sort();
+    // Out from the anchor edge, each slot past the ones before it.
+    var from = 0.0;
+    for (final q in keys) {
+      final s = m.slots[q]!;
       final w = m.slotWidth(s.target);
-      final x = m.anchor == TickerAnchor.right
-          ? offset.dx + m.width - dist[q] - w
-          : offset.dx + dist[q];
-      _drawDrum(canvas, s, x, offset.dy, w, a);
+      final x = m.anchor == TickerAnchor.right ? m.width - from - w : from;
+      from += w;
+      final alpha = s.alpha.clamp(0.0, 1.0);
+      if (alpha > 0.01) {
+        _drawDrum(canvas, s, offset.dx + x, offset.dy, w, alpha);
+      }
     }
   }
 
@@ -709,7 +770,8 @@ class _RenderTickerText extends RenderBox {
   /// window, each foreshortened and dimmed by its angle. A turning glyph is
   /// drawn at rest into a layer whose matrix filter carries the turn, so it
   /// moves at sub-pixel precision; its ink is never clipped to the slot.
-  void _drawDrum(Canvas canvas, _Slot s, double x, double y, double slotW, double slotAlpha) {
+  void _drawDrum(Canvas canvas, _Slot s, double x, double y, double slotW,
+      double slotAlpha) {
     final m = _model;
     final base = s.wheel.round();
     for (var k = -1; k <= 1; k++) {
@@ -717,7 +779,8 @@ class _RenderTickerText extends RenderBox {
       if (theta.abs() > Drum.cullAngle) continue;
       final alpha = Drum.alpha(theta) * slotAlpha;
       if (alpha <= 0.01) continue;
-      final ch = s.ring[_Slot._mod(base + k, s.ring.length)];
+      final ch = s.glyphAt(base + k);
+      if (ch == null) continue;
       final tp = m.glyph(ch);
       final dy = Drum.dy(theta, m.height);
       final scaleY = Drum.scaleY(theta);
@@ -734,24 +797,24 @@ class _RenderTickerText extends RenderBox {
       final paint = Paint()..color = Color.fromRGBO(0, 0, 0, alpha);
       var bounds = rest;
       if (turning) {
-        final cx = x + slotW / 2;
-        final cy = y + m.height / 2;
-        final turn = Matrix4.translationValues(cx, cy + dy, 0)
-          ..multiply(Matrix4.diagonal3Values(1, scaleY, 1))
-          ..multiply(Matrix4.translationValues(-cx, -cy, 0));
-        final ui.ImageFilter matrix = ui.ImageFilter.matrix(
-          turn.storage,
-          filterQuality: FilterQuality.medium,
-        );
+        // Foreshortened about the slot's middle, then carried down the face.
+        final ty = (y + m.height / 2) * (1 - scaleY) + dy;
+        final turn = Float64List(16)
+          ..[0] = 1
+          ..[5] = scaleY
+          ..[10] = 1
+          ..[13] = ty
+          ..[15] = 1;
+        final ui.ImageFilter matrix =
+            ui.ImageFilter.matrix(turn, filterQuality: FilterQuality.medium);
         // The glyph's own speed down the drum's face, as a shutter sees it.
         final speed = s.velocity.abs() *
             Drum.stepAngle *
             Drum.radiusFraction *
             m.height *
             math.cos(theta).abs();
-        final smear = motionBlur
-            ? math.min(speed * _shutter, m.height * _maxSmear)
-            : 0.0;
+        final smear =
+            motionBlur ? math.min(speed * _shutter, m.height * _maxSmear) : 0.0;
         paint.imageFilter = smear < 0.3
             ? matrix
             : ui.ImageFilter.compose(
@@ -762,10 +825,16 @@ class _RenderTickerText extends RenderBox {
                 ),
                 inner: matrix,
               );
-        bounds = bounds.expandToInclude(MatrixUtils.transformRect(turn, rest));
+        bounds = rest.expandToInclude(Rect.fromLTRB(
+          rest.left,
+          rest.top * scaleY + ty,
+          rest.right,
+          rest.bottom * scaleY + ty,
+        ));
       }
       canvas.saveLayer(bounds, paint);
       tp.paint(canvas, at);
+      holdWhole(canvas, at & tp.size, m.height);
       canvas.restore();
     }
   }

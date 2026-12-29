@@ -10,6 +10,20 @@ import '../frame.dart';
 import '../internal.dart';
 import '../painter.dart';
 
+/// When a loop that sweeps for the first `1 - rest` of every [period] next
+/// moves: now, while it is sweeping; at the start of the next period, while it
+/// rests.
+double _nextSweep(double time, Duration period, double rest) {
+  final periodS = period.inMicroseconds / 1e6;
+  if (periodS <= 0) return double.infinity;
+  final cycles = time / periodS;
+  final cycle = cycles.floorToDouble();
+  return cycles - cycle < _sweepOf(rest) ? time : (cycle + 1) * periodS;
+}
+
+/// The part of a period a sweep takes, when [rest] of it is spent at rest.
+double _sweepOf(double rest) => (1 - rest).clamp(0.15, 1.0);
+
 /// A soft band of light glides across the text in reading order while the
 /// letters under it lift a hair and settle — then the text rests until the
 /// next sweep. One clock drives both the sheen and the lift, so they never
@@ -114,13 +128,16 @@ class Shimmer extends TextEffect {
   /// The weight of the band at each of [bandStops].
   static const List<double> bandProfile = [0, 0.35, 1, 0.35, 0];
 
+  /// Between sweeps nothing changes until the next one starts.
+  @override
+  double nextChange(double time) => _nextSweep(time, period, rest);
+
   @override
   void apply(TextFrame frame, UnitSlice slice) {
     if (slice.isEmpty) return;
     final periodS = period.inMicroseconds / 1e6;
     final phase = periodS <= 0 ? 0.0 : (frame.time / periodS) % 1.0;
-    final sweep = (1 - rest).clamp(0.15, 1.0);
-    final raw = phase / sweep;
+    final raw = phase / _sweepOf(rest);
     if (raw >= 1) return; // resting — plain text, no layer, no shader
     final b = band.clamp(0.02, 0.49);
     final eased = KineticEase.sweep.transform(raw);
@@ -254,6 +271,23 @@ class Sparkle extends TextEffect {
   @override
   bool get continuous => true;
 
+  /// The part of its cycle a glint is alive for.
+  static const double _live = 0.55;
+
+  /// Nothing changes while every glint is resting.
+  @override
+  double nextChange(double time) {
+    final periodS = period.inMicroseconds / 1e6;
+    if (periodS <= 0) return double.infinity;
+    var next = double.infinity;
+    for (var k = 0; k < count; k++) {
+      final t = ((time / periodS) + hash01(k + 303, seed)) % 1.0;
+      if (t < _live) return time;
+      next = math.min(next, time + (1 - t) * periodS);
+    }
+    return next;
+  }
+
   @override
   void apply(TextFrame frame, UnitSlice slice) {
     if (slice.isEmpty || count <= 0) return;
@@ -262,8 +296,9 @@ class Sparkle extends TextEffect {
       final periodS = period.inMicroseconds / 1e6;
       final paint = Paint()..style = PaintingStyle.fill;
       for (var k = 0; k < count; k++) {
-        final pick = slice.units[
-            (hash01(k, seed) * slice.length).floor().clamp(0, slice.length - 1)];
+        final pick = slice.units[(hash01(k, seed) * slice.length)
+            .floor()
+            .clamp(0, slice.length - 1)];
         final u = shaped.units[pick];
         final grow = shaped.lineOf(u).height * spill;
         final box = u.rect.inflate(grow);
@@ -271,9 +306,8 @@ class Sparkle extends TextEffect {
         final y = box.top + hash01(k + 202, seed) * box.height;
         final phase = hash01(k + 303, seed);
         final t = periodS <= 0 ? 0.0 : ((f.time / periodS) + phase) % 1.0;
-        const live = 0.55;
-        if (t >= live) continue;
-        final env = math.sin(math.pi * (t / live));
+        if (t >= _live) continue;
+        final env = math.sin(math.pi * (t / _live));
         final outer = size / 2 * env;
         if (outer < 0.3) continue;
         final inner = outer * 0.26;
@@ -387,7 +421,8 @@ class Wave extends TextEffect {
     if (periodS <= 0 || length <= 0) return;
     final w = tau * frame.time / periodS;
     for (var k = 0; k < slice.length; k++) {
-      frame.pose(slice.units[k]).dy += amplitude * math.sin(w - k / length * tau);
+      frame.pose(slice.units[k]).dy +=
+          amplitude * math.sin(w - k / length * tau);
     }
   }
 
@@ -564,14 +599,17 @@ class Spotlight extends TextEffect {
     return KineticEase.sweep.transform(math.min(head, tail));
   }
 
+  /// Between sweeps nothing changes until the next one starts.
+  @override
+  double nextChange(double time) => _nextSweep(time, period, rest);
+
   @override
   void apply(TextFrame frame, UnitSlice slice) {
     if (slice.isEmpty) return;
     final periodS = period.inMicroseconds / 1e6;
     if (periodS <= 0) return;
     final phase = (frame.time / periodS) % 1.0;
-    final sweep = (1 - rest).clamp(0.15, 1.0);
-    final raw = phase / sweep;
+    final raw = phase / _sweepOf(rest);
     if (raw >= 1) return; // resting — plain text, no mask, no layer
     final b = band.clamp(0.02, 0.49);
     final eased = KineticEase.sweep.transform(raw);
@@ -675,18 +713,44 @@ class Flicker extends TextEffect {
     return 1;
   }
 
+  /// Where [envelope] steps.
+  static const List<double> _steps = [0.25, 0.4, 0.55, 0.7, 0.8];
+
+  /// The part of its cycle a letter flickers for.
+  static const double _window = 0.14;
+
+  /// A flicker is a handful of hard steps, and nothing happens between them.
+  @override
+  double nextChange(double time) {
+    final periodS = period.inMicroseconds / 1e6;
+    if (periodS <= 0) return double.infinity;
+    var next = double.infinity;
+    for (var j = 0; j < count; j++) {
+      final t = ((time / periodS) + hash01(j + 77, seed)) % 1.0;
+      var to = 1.0; // lit again, until this letter's next cycle
+      for (final step in _steps) {
+        if (t < step * _window) {
+          to = step * _window;
+          break;
+        }
+      }
+      next = math.min(next, time + (to - t) * periodS);
+    }
+    return next;
+  }
+
   @override
   void apply(TextFrame frame, UnitSlice slice) {
     if (slice.isEmpty || count <= 0) return;
     final periodS = period.inMicroseconds / 1e6;
     if (periodS <= 0) return;
-    const window = 0.14;
     for (var j = 0; j < count; j++) {
-      final k = (hash01(j, seed) * slice.length).floor().clamp(0, slice.length - 1);
+      final k =
+          (hash01(j, seed) * slice.length).floor().clamp(0, slice.length - 1);
       final phase = hash01(j + 77, seed);
       final t = ((frame.time / periodS) + phase) % 1.0;
-      if (t >= window) continue;
-      final on = envelope(t / window);
+      if (t >= _window) continue;
+      final on = envelope(t / _window);
       frame.pose(slice.units[k]).opacity *= 1 - depth * (1 - on);
     }
   }
@@ -746,7 +810,8 @@ class Glow extends TextEffect {
     if (p != null) {
       final periodS = p.inMicroseconds / 1e6;
       if (periodS > 0) {
-        level *= 0.55 + 0.45 * (0.5 - 0.5 * math.cos(tau * frame.time / periodS));
+        level *=
+            0.55 + 0.45 * (0.5 - 0.5 * math.cos(tau * frame.time / periodS));
       }
     }
     final units = slice.units;
@@ -764,11 +829,13 @@ class Glow extends TextEffect {
             tileMode: TileMode.decal,
           ),
       );
-      paintGlyphsOf(canvas, f, units);
+      paintGlyphsOf(canvas, f, units, soft: sigma >= 1.5);
       if (c != null) {
-        canvas.drawRect(cover, Paint()
-          ..color = c
-          ..blendMode = BlendMode.srcIn);
+        canvas.drawRect(
+            cover,
+            Paint()
+              ..color = c
+              ..blendMode = BlendMode.srcIn);
       }
       canvas.restore();
     });

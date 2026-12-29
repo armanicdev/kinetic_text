@@ -1,0 +1,268 @@
+// Every letter moves whole, and only what moves costs anything. Checked on
+// real glyphs (Leraw, test/fonts): pixels, not boxes.
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kinetic_text/kinetic_text.dart';
+
+import 'support/ink.dart';
+
+const latin = 'Fresh harvest, 12,000 kg';
+const kurdish = 'پشتڕاستکراوەتەوە لێرە';
+
+List<String> unitsOf(ShapedText s) =>
+    [for (final u in s.units) s.text.substring(u.start, u.end)];
+
+void main() {
+  setUpAll(loadLeraw);
+
+  group('a moving letter', () {
+    // The engine crops a layer to the outlines of its glyphs, and hinting
+    // draws past them: the top of every round letter used to be shaved off
+    // while it moved.
+    for (final text in [latin, kurdish]) {
+      test('is the letter at rest, moved: "$text"', () async {
+        final s = shape(text);
+        for (final u in s.units) {
+          final frame = posed(s, (i, pose) {
+            if (i != u.index) {
+              pose.opacity = 0;
+            } else {
+              pose
+                ..dx = 2
+                ..dy = 5;
+            }
+          });
+          final moved = await render(s, (c) => paintGlyphs(c, frame));
+          final rest = await render(s, (c) {
+            c.translate(2, 5);
+            s.paintUnits(c, [u.index]);
+          });
+          expect(moved.worstAgainst(rest), lessThanOrEqualTo(2),
+              reason: '${u.index}: ${text.substring(u.start, u.end)}');
+        }
+        s.dispose();
+      }, skip: !haveLeraw);
+    }
+
+    test('under a mask is as tall as without one', () async {
+      final s = shape(latin);
+      final frame = posed(s, (_, __) {})
+        ..ink.add(const InkPass(
+          units: null,
+          color: Color(0xFFFFFFFF),
+          blendMode: BlendMode.dstIn,
+        ));
+      final masked = await render(s, (c) => paintGlyphs(c, frame));
+      final plain = await render(s, (c) => s.painter.paint(c, Offset.zero));
+      expect(masked.worstAgainst(plain), lessThanOrEqualTo(1));
+      s.dispose();
+    }, skip: !haveLeraw);
+  });
+
+  group('what moves and what rests make the whole text', () {
+    Future<void> check(ShapedText s, {String? reason}) async {
+      final all = await render(s, (c) => s.painter.paint(c, Offset.zero));
+      for (final u in s.units) {
+        final alone = await render(s, (c) => s.paintUnits(c, [u.index]));
+        final rest = await render(s, (c) {
+          s.paintExcept(c, [for (final v in s.units) v.index == u.index]);
+        });
+        expect(rest.under(alone).worstAgainst(all), lessThanOrEqualTo(4),
+            reason: '$reason, unit ${u.index} of ${s.units.length}');
+      }
+    }
+
+    test('wherever an ellipsis cuts it', () async {
+      // Cut after a space, the ellipsis used to belong to no letter: it was
+      // gone while anything moved, and popped back in at the end.
+      for (final unit in [TextUnit.grapheme, TextUnit.word]) {
+        for (var width = 70.0; width < 270; width += 23) {
+          final s = shape('A label far too long for it',
+              unit: unit, maxWidth: width, maxLines: 1, ellipsis: '…');
+          await check(s, reason: '$unit at $width');
+          s.dispose();
+        }
+      }
+      for (var width = 90.0; width < 200; width += 37) {
+        final s = shape('پسووڵەکەت ئامادەیە لێرە پارەکەی بدە',
+            maxWidth: width, maxLines: 2, ellipsis: '…');
+        await check(s, reason: 'Kurdish at $width');
+        s.dispose();
+      }
+    }, skip: !haveLeraw);
+
+    test('when a long word is broken over several lines', () async {
+      final s = shape('incomprehensibilities of it',
+          unit: TextUnit.word, maxWidth: 110);
+      expect(s.lines.length, greaterThan(2));
+      expect(s.units.first.line, 0, reason: 'it starts on the first line');
+      expect(s.lineRectsOf([0]).length, greaterThan(1),
+          reason: 'a marker behind it has a piece on every line');
+      await check(s);
+      final whole = await render(s, (c) => s.paintUnits(c, [0]));
+      final moved = await render(
+        s,
+        (c) => paintGlyphs(
+            c,
+            posed(s, (i, pose) {
+              i == 0 ? pose.dy = 4 : pose.opacity = 0;
+            })),
+      );
+      expect(moved.ink, closeTo(whole.ink, whole.ink * 0.02));
+      s.dispose();
+    }, skip: !haveLeraw);
+
+    test('an index given twice is one letter, not two', () async {
+      final s = shape('abc');
+      final once = await render(s, (c) => s.paintUnits(c, [0]));
+      final thrice = await render(s, (c) => s.paintUnits(c, [0, 0, 0]));
+      expect(thrice.worstAgainst(once), 0);
+      s.dispose();
+    });
+  });
+
+  group('characters the font sets as one glyph', () {
+    test('are one unit', () {
+      // Split, each third of an `ffi` flew off on its own.
+      final cases = {
+        'office': ['o', 'ffi', 'c', 'e'],
+        'fi fl': ['fi', 'fl'],
+        'لا': ['لا'],
+        // As wide as each other, and still two letters.
+        'nun': ['n', 'u', 'n'],
+        'بتن': ['ب', 'ت', 'ن'],
+        '1200': ['1', '2', '0', '0'],
+      };
+      for (final MapEntry(key: text, value: want) in cases.entries) {
+        final s = shape(text);
+        expect(unitsOf(s), want);
+        for (var i = 0; i < s.units.length; i++) {
+          expect(s.units[i].index, i);
+        }
+        s.dispose();
+      }
+    }, skip: !haveLeraw);
+
+    test('are one unit across a change of colour, and apart when told', () {
+      const red = TextStyle(color: Color(0xFFFF0000));
+      final across = shape(
+        'office',
+        span: const TextSpan(style: leraw, children: [
+          TextSpan(text: 'of'),
+          TextSpan(text: 'fice', style: red),
+        ]),
+      );
+      expect(unitsOf(across), ['o', 'ffi', 'c', 'e']);
+      across.dispose();
+      final apart = shape(
+        'office',
+        style: leraw.copyWith(fontFeatures: const [
+          FontFeature.disable('liga'),
+        ]),
+      );
+      expect(unitsOf(apart).length, 6);
+      apart.dispose();
+    }, skip: !haveLeraw);
+  });
+
+  test('letters that fade as one show no seam where they join', () async {
+    // Each in a layer of its own, the overlap of every join showed through as
+    // a darker tick.
+    final s = shape(kurdish);
+    final rest = await render(s, (c) => s.painter.paint(c, Offset.zero));
+    final faded = await render(
+        s, (c) => paintGlyphs(c, posed(s, (_, pose) => pose.opacity = 0.5)));
+    expect(faded.worstAgainst(rest.faded(0.5)), lessThanOrEqualTo(3));
+    s.dispose();
+  }, skip: !haveLeraw);
+
+  group('a frame', () {
+    CountingCanvas painted(ShapedText s, TextFrame frame) {
+      final canvas = CountingCanvas();
+      paintFrame(canvas, frame);
+      return canvas;
+    }
+
+    test('costs each moving letter the same, however long the text', () {
+      for (final repeat in [1, 8]) {
+        final s = shape(List.filled(repeat, 'Moving').join(' '));
+        final n = s.units.length;
+        var k = 0;
+        final canvas = painted(s, posed(s, (_, pose) => pose.dy = 1.0 + ++k));
+        expect(canvas.count(#saveLayer), n, reason: 'a layer a letter');
+        expect(canvas.count(#drawPicture), n, reason: 'one recording a letter');
+        expect(canvas.count(#drawParagraph), 0,
+            reason: 'no letter walks the whole paragraph');
+        s.dispose();
+      }
+    });
+
+    test('gives letters that move as one a single layer a line', () {
+      final s = shape('one two three four five six', maxWidth: 120);
+      final lines = s.lines.length;
+      expect(lines, greaterThan(1));
+      final canvas = painted(
+          s,
+          posed(
+              s,
+              (_, pose) => pose
+                ..dy = 6
+                ..opacity = 0.4));
+      expect(canvas.count(#saveLayer), lines);
+      s.dispose();
+    });
+
+    test('at rest, or so near it that no eye can tell, is one plain paint', () {
+      final s = shape(latin);
+      for (final off in [0.0, 0.004]) {
+        final canvas = painted(s, posed(s, (_, pose) => pose.dy = off));
+        expect(canvas.count(#drawParagraph), 1);
+        expect(canvas.count(#saveLayer), 0);
+      }
+      s.dispose();
+    });
+
+    test('with every letter on its way opens no layer for the text at rest',
+        () {
+      final s = shape('abc');
+      final frame = posed(s, (_, pose) => pose.opacity = 0)
+        ..ink.add(const InkPass(units: null, color: Color(0xFFFF0000)));
+      expect(painted(s, frame).count(#saveLayer), 0);
+      s.dispose();
+    });
+
+    test('sorts overlapping passes into the order they were given', () async {
+      // Red over all, then green over two letters, one of them named twice:
+      // green wins there and nowhere else.
+      final s = shape('nnnn');
+      final frame = posed(s, (_, __) {})
+        ..ink.add(const InkPass(units: null, color: Color(0xFFFF0000)))
+        ..ink.add(const InkPass(units: [1, 2, 1], color: Color(0xFF00FF00)))
+        ..ink.add(const InkPass(units: [2], color: Color(0xFF0000FF)));
+      final px = await render(s, (c) => paintGlyphs(c, frame));
+      List<int> strongest(int unit) {
+        final x = ((40 + s.units[unit].rect.center.dx) * 2).round();
+        var best = [0, 0, 0, 0];
+        for (var y = 0; y < px.height; y++) {
+          for (var dx = -14; dx <= 14; dx++) {
+            final at = (y * px.width + x + dx) * 4;
+            if (px.bytes[at + 3] > best[3]) {
+              best = px.bytes.sublist(at, at + 4);
+            }
+          }
+        }
+        return [for (final c in best.take(3)) c > 128 ? 1 : 0];
+      }
+
+      expect([
+        for (var i = 0; i < 4; i++) strongest(i)
+      ], [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [1, 0, 0],
+      ]);
+      s.dispose();
+    }, skip: !haveLeraw);
+  });
+}

@@ -140,28 +140,18 @@ class Glint extends StaggeredEffect {
   final double intensity;
 
   @override
-  void apply(TextFrame frame, UnitSlice slice) {
-    super.apply(frame, slice);
-    final n = slice.length;
-    for (var k = 0; k < n; k++) {
-      final unit = slice.units[k];
-      final local = staggered(frame.progress, slice.rank(k, order), n, stagger);
-      if (local <= 0 || local >= 1) continue;
-      final glint = math.sin(math.pi * local) * intensity;
-      final base = colorAlong(sheen, n <= 1 ? 0 : k / (n - 1));
-      frame.ink.add(InkPass(
-        units: [unit],
-        color: base.withValues(alpha: (base.a * glint).clamp(0.0, 1.0)),
-        blendMode: BlendMode.srcATop,
-      ));
-    }
-  }
-
-  @override
   void poseUnit(TextFrame frame, UnitBox unit, UnitPose pose, double local,
       double eased, int k, int n) {
     pose.opacity *= eased.clamp(0.0, 1.0);
     pose.scale *= lerp(scaleFrom, 1, eased);
+    if (local <= 0 || local >= 1) return;
+    final glint = math.sin(math.pi * local) * intensity;
+    final base = colorAlong(sheen, n <= 1 ? 0 : k / (n - 1));
+    frame.ink.add(InkPass(
+      units: [unit.index],
+      color: base.withValues(alpha: (base.a * glint).clamp(0.0, 1.0)),
+      blendMode: BlendMode.srcATop,
+    ));
   }
 
   @override
@@ -245,6 +235,14 @@ class Typewriter extends TextEffect {
   @override
   bool get continuous => cursor != null && holdCursor;
 
+  /// The cursor changes twice a blink, and at no other time.
+  @override
+  double nextChange(double time) {
+    final half = blink.inMicroseconds / 2e6;
+    if (half <= 0) return double.infinity;
+    return ((time / half).floorToDouble() + 1) * half;
+  }
+
   @override
   void apply(TextFrame frame, UnitSlice slice) {
     final n = slice.length;
@@ -268,8 +266,8 @@ class Typewriter extends TextEffect {
     if (c == null) return;
     final done = shown >= n;
     if (done && !holdCursor) return;
-    final blinkOn = !done ||
-        ((frame.time * 1000 / blink.inMilliseconds) % 1.0) < 0.5;
+    final blinkOn =
+        !done || ((frame.time * 1e6 / blink.inMicroseconds) % 1.0) < 0.5;
     if (!blinkOn) return;
     final reading = frame.directionOf(slice);
     frame.over.add((canvas, f) {
@@ -310,7 +308,8 @@ class Typewriter extends TextEffect {
       other.order == order;
 
   @override
-  int get hashCode => Object.hash(cursor, cursorWidth, blink, holdCursor, order);
+  int get hashCode =>
+      Object.hash(cursor, cursorWidth, blink, holdCursor, order);
 }
 
 /// Letters drop in from above and land with one soft overshoot — the settle
@@ -467,10 +466,12 @@ class Outline extends StaggeredEffect {
   void apply(TextFrame frame, UnitSlice slice) {
     final n = slice.length;
     if (n == 0) return;
+    final progress = frame.progress;
     final traced = <(int, double, double)>[]; // unit, sweep 0..1, stroke alpha
+    final whole = <int>[]; // traced all the way round, at full strength
     for (var k = 0; k < n; k++) {
       final unit = slice.units[k];
-      final local = staggered(frame.progress, slice.rank(k, order), n, stagger);
+      final local = staggered(progress, slice.rank(k, order), n, stagger);
       final double alpha;
       if (fill) {
         if (local >= 1) continue;
@@ -484,17 +485,24 @@ class Outline extends StaggeredEffect {
         alpha = 1;
       }
       final sweep = curve.transform((local / _sweepEnd).clamp(0.0, 1.0));
-      if (sweep > 0 && alpha > 0.01) traced.add((unit, sweep, alpha));
+      if (sweep >= 1 && alpha >= 1) {
+        whole.add(unit);
+      } else if (sweep > 0 && alpha > 0.01) {
+        traced.add((unit, sweep, alpha));
+      }
     }
-    if (traced.isEmpty) return;
+    if (traced.isEmpty && whole.isEmpty) return;
     final ring = colors;
     final recolour = ring != null && ring.isNotEmpty;
     final rtl = frame.readsRtl(slice);
     final units = slice.units;
     frame.over.add((canvas, f) {
       final shaped = f.shaped;
-      final cover = shaped.cellsOf([for (final (i, _, _) in traced) i]);
+      final cover =
+          shaped.cellsOf([...whole, for (final (i, _, _) in traced) i]);
       if (recolour) canvas.saveLayer(cover, Paint());
+      shaped.paintUnits(canvas, whole,
+          stroke: width, strokeColor: recolour ? null : color);
       for (final (i, sweep, alpha) in traced) {
         final u = shaped.units[i];
         final cell = shaped.cellOf(u);
@@ -511,11 +519,15 @@ class Outline extends StaggeredEffect {
           canvas.clipPath(wedge);
         }
         if (alpha < 1) {
-          canvas.saveLayer(cell, Paint()..color = Color.fromRGBO(0, 0, 0, alpha));
+          canvas.saveLayer(
+              cell, Paint()..color = Color.fromRGBO(0, 0, 0, alpha));
         }
         shaped.paintUnits(canvas, [i],
             stroke: width, strokeColor: recolour ? null : color);
-        if (alpha < 1) canvas.restore();
+        if (alpha < 1) {
+          holdWhole(canvas, u.rect, shaped.tallestLine);
+          canvas.restore();
+        }
         canvas.restore();
       }
       if (recolour) {
@@ -524,7 +536,9 @@ class Outline extends StaggeredEffect {
           cover,
           Paint()
             ..blendMode = BlendMode.srcIn
-            ..shader = LinearGradient(colors: along.length == 1 ? [along.first, along.first] : along)
+            ..shader = LinearGradient(
+                    colors:
+                        along.length == 1 ? [along.first, along.first] : along)
                 .createShader(shaped.boundsOf(units)),
         );
         canvas.restore();
@@ -587,12 +601,13 @@ class Scramble extends TextEffect {
   void apply(TextFrame frame, UnitSlice slice) {
     final n = slice.length;
     if (n == 0 || glyphs.isEmpty) return;
-    final tick = (frame.progress.clamp(0.0, 1.0) * steps).floor();
-    final pool = glyphs.characters.toList();
+    final progress = frame.progress;
+    final tick = (progress.clamp(0.0, 1.0) * steps).floor();
+    final pool = _poolOf(glyphs);
     final live = <(int, String)>[];
     for (var k = 0; k < n; k++) {
       final unit = slice.units[k];
-      final local = staggered(frame.progress, slice.rank(k, order), n, stagger);
+      final local = staggered(progress, slice.rank(k, order), n, stagger);
       if (local >= 1) continue;
       frame.pose(unit).opacity *= 0;
       final pick = (hash01(k * 31 + tick, seed) * pool.length).floor();
@@ -602,9 +617,10 @@ class Scramble extends TextEffect {
     frame.over.add((canvas, f) {
       final shaped = f.shaped;
       final root = shaped.painter.text!;
+      final styles = _styles[root] ??= {};
       for (final (i, glyph) in live) {
         final u = shaped.units[i];
-        final style = _styleAt(root, u.start);
+        final style = styles[u.start] ??= _styleAt(root, u.start);
         final tp = _standIn(style, shaped.painter.textScaler, glyph);
         final line = shaped.lineOf(u);
         final x = u.rect.center.dx - tp.width / 2;
@@ -618,18 +634,48 @@ class Scramble extends TextEffect {
     });
   }
 
-  static TextStyle? _styleAt(InlineSpan root, int offset) {
-    final base = root.style;
-    final span = root.getSpanForPosition(TextPosition(offset: offset));
-    if (span == null || identical(span, root)) return base;
-    return base == null ? span.style : base.merge(span.style);
+  /// The pool of the last [glyphs] drawn, cut into characters.
+  static (String, List<String>) _pool = ('', const []);
+
+  static List<String> _poolOf(String glyphs) {
+    if (_pool.$1 != glyphs) _pool = (glyphs, glyphs.characters.toList());
+    return _pool.$2;
+  }
+
+  /// Per text, the resolved style at each letter it was asked for.
+  static final Expando<Map<int, TextStyle>> _styles = Expando();
+
+  /// The style at [offset], every span above it merged in.
+  static TextStyle _styleAt(InlineSpan root, int offset) {
+    var at = 0;
+    TextStyle? found;
+    void walk(InlineSpan span, TextStyle above) {
+      if (found != null) return;
+      final style = above.merge(span.style);
+      if (span is! TextSpan) {
+        at += 1;
+        return;
+      }
+      at += span.text?.length ?? 0;
+      if (offset < at) {
+        found = style;
+        return;
+      }
+      for (final c in span.children ?? const <InlineSpan>[]) {
+        walk(c, style);
+      }
+    }
+
+    walk(root, const TextStyle());
+    return found ?? root.style ?? const TextStyle();
   }
 
   // Stand-in painters, one per (style, scale, glyph). Bounded: the whole
   // cache is dropped when it grows past a few hundred entries.
-  static final Map<(TextStyle?, TextScaler, String), TextPainter> _standIns = {};
+  static final Map<(TextStyle, TextScaler, String), TextPainter> _standIns = {};
 
-  static TextPainter _standIn(TextStyle? style, TextScaler scaler, String glyph) {
+  static TextPainter _standIn(
+      TextStyle style, TextScaler scaler, String glyph) {
     if (_standIns.length > 384) {
       for (final p in _standIns.values) {
         p.dispose();
@@ -695,28 +741,6 @@ class Prism extends StaggeredEffect {
   static final List<Color> _spectrum = rainbowColors();
 
   @override
-  void apply(TextFrame frame, UnitSlice slice) {
-    super.apply(frame, slice);
-    final ring = colors == null || colors!.isEmpty ? _spectrum : colors!;
-    final n = slice.length;
-    for (var k = 0; k < n; k++) {
-      final unit = slice.units[k];
-      final local = staggered(frame.progress, slice.rank(k, order), n, stagger);
-      if (local <= 0 || local >= 1) continue;
-      // Full colour on arrival, the letter's own ink by the time it lands.
-      final wash =
-          1 - KineticEase.sweep.transform(((local - 0.45) / 0.55).clamp(0.0, 1.0));
-      if (wash <= 0.01) continue;
-      final hue = colorAround(ring, (n <= 1 ? 0 : k / n) + local * turn);
-      frame.ink.add(InkPass(
-        units: [unit],
-        color: hue.withValues(alpha: hue.a * wash),
-        blendMode: BlendMode.srcATop,
-      ));
-    }
-  }
-
-  @override
   void poseUnit(TextFrame frame, UnitBox unit, UnitPose pose, double local,
       double eased, int k, int n) {
     if (local >= 1) return;
@@ -724,6 +748,18 @@ class Prism extends StaggeredEffect {
     pose.scale *= lerp(scaleFrom, 1, eased);
     pose.pivot = UnitPivot.baseline;
     pose.opacity *= KineticEase.arrive.transform((local * 2).clamp(0.0, 1.0));
+    if (local <= 0) return;
+    // Full colour on arrival, the letter's own ink by the time it lands.
+    final wash = 1 -
+        KineticEase.sweep.transform(((local - 0.45) / 0.55).clamp(0.0, 1.0));
+    if (wash <= 0.01) return;
+    final ring = colors == null || colors!.isEmpty ? _spectrum : colors!;
+    final hue = colorAround(ring, (n <= 1 ? 0 : k / n) + local * turn);
+    frame.ink.add(InkPass(
+      units: [unit.index],
+      color: hue.withValues(alpha: hue.a * wash),
+      blendMode: BlendMode.srcATop,
+    ));
   }
 
   @override
@@ -801,10 +837,23 @@ class Wipe extends TextEffect {
     // Exact breakpoints of the piecewise-linear mask, then the mask at each.
     final e = -f + p * (1 + f);
     final r = -f + p * (0.5 + f);
-    final xs = <double>{0, 1, 0.5, e, e + f, 1 - e, 1 - e - f, r, r + f, 1 - r, 1 - r - f,
-      0.5 - r, 0.5 - r - f, 0.5 + r, 0.5 + r + f}
-        .where((x) => x >= 0 && x <= 1)
-        .toList()
+    final xs = <double>{
+      0,
+      1,
+      0.5,
+      e,
+      e + f,
+      1 - e,
+      1 - e - f,
+      r,
+      r + f,
+      1 - r,
+      1 - r - f,
+      0.5 - r,
+      0.5 - r - f,
+      0.5 + r,
+      0.5 + r + f
+    }.where((x) => x >= 0 && x <= 1).toList()
       ..sort();
     frame.ink.add(InkPass(
       units: slice.units,

@@ -1,0 +1,268 @@
+// TextMorph: one exchange, however it is cut short, resized or restyled.
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kinetic_text/kinetic_text.dart';
+
+import 'support/hosts.dart';
+import 'support/ink.dart';
+
+const styles = <String, MorphStyle>{
+  'sheen': MorphStyle.sheen(),
+  'slide': MorphStyle.slide(),
+  'roll': MorphStyle.roll(),
+  'crossfade': MorphStyle.crossfade(),
+  'fold': MorphStyle.fold(),
+  'wipe': MorphStyle.wipe(),
+};
+const second = Duration(seconds: 1);
+
+void main() {
+  setUpAll(loadLeraw);
+
+  CustomPaint paintOf(WidgetTester tester) =>
+      tester.widget<CustomPaint>(find.descendant(
+          of: find.byType(TextMorph), matching: find.byType(CustomPaint)));
+  double widthOf(WidgetTester tester) =>
+      tester.getSize(find.byType(TextMorph)).width;
+
+  group('cut short', () {
+    final key = GlobalKey();
+    Widget morph(String text, MorphStyle style, {AlignmentGeometry? align}) =>
+        page(RepaintBoundary(
+          key: key,
+          child: SizedBox(
+            width: 260,
+            height: 90,
+            child: Align(
+              alignment: align ?? Alignment.centerLeft,
+              child: TextMorph(text,
+                  morph: style, alignment: align, duration: second),
+            ),
+          ),
+        ));
+
+    for (final MapEntry(key: name, value: style) in styles.entries) {
+      testWidgets('$name carries on from what is on the screen',
+          (tester) async {
+        for (final (from, to, next) in const [
+          ('Autumn', 'Winter', 'Spring'),
+          ('12,000', '12,500', '9,750'), // letters shared, then not
+          ('Bookings', 'Book', 'Booking'), // and letters only ever leaving
+        ]) {
+          for (final at in [0.08, 0.3, 0.48, 0.65, 0.9]) {
+            await tester.pumpWidget(page(const SizedBox()));
+            await tester.pumpWidget(morph(from, style));
+            await tester.pumpWidget(morph(to, style));
+            await tester.pump();
+            await tester.pump(second * at);
+            final before = await shoot(tester, key);
+            // No time passes: nothing may move.
+            await tester.pumpWidget(morph(next, style));
+            final after = await shoot(tester, key);
+            expect(before.movedTo(after), lessThan(before.ink * 0.03),
+                reason: '$from → $to at $at → $next');
+          }
+        }
+        await tester.pumpAndSettle();
+        // And it lands exactly on the last value.
+        final landed = await shoot(tester, key);
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester.pumpWidget(morph('Booking', style));
+        expect((await shoot(tester, key)).worstAgainst(landed), 0);
+      }, skip: !haveLeraw);
+    }
+
+    testWidgets('the box eases on from the width it has', (tester) async {
+      for (final align in [Alignment.centerLeft, Alignment.center]) {
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester
+            .pumpWidget(morph('Hi', const MorphStyle.slide(), align: align));
+        await tester.pumpWidget(
+            morph('A longer label', const MorphStyle.slide(), align: align));
+        await tester.pump();
+        await tester.pump(second * 0.1);
+        final width = widthOf(tester);
+        await tester
+            .pumpWidget(morph('Bye', const MorphStyle.slide(), align: align));
+        expect(widthOf(tester), closeTo(width, 0.01));
+        await tester.pump(second * 0.02);
+        expect(widthOf(tester), closeTo(width, width * 0.2));
+        await tester.pumpAndSettle();
+        expect(widthOf(tester), lessThan(width));
+      }
+    });
+
+    testWidgets('and then cut into other units, it starts them afresh',
+        (tester) async {
+      Widget morph(String text, TextUnit unit) => page(TextMorph(text,
+          unit: unit, morph: const MorphStyle.slide(), duration: second));
+      for (final (before, after) in [
+        (TextUnit.word, TextUnit.grapheme),
+        (TextUnit.grapheme, TextUnit.word),
+      ]) {
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester.pumpWidget(morph('Autumn sale', before));
+        await tester.pumpWidget(morph('Winter sale', before));
+        await tester.pump(second * 0.3);
+        await tester.pumpWidget(morph('Spring sale', before));
+        await tester.pump(second * 0.1);
+        await tester.pumpWidget(morph('Spring sale', after));
+        await tester.pump(second * 0.1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpAndSettle();
+      }
+    });
+
+    testWidgets('on every frame, it keeps up and lets go', (tester) async {
+      for (final style in styles.values) {
+        for (var i = 0; i < 90; i++) {
+          await tester.pumpWidget(morph('${i * 7919 % 1000} left', style),
+              duration: const Duration(milliseconds: 16));
+          expect(tester.takeException(), isNull, reason: '$style at $i');
+        }
+        await tester.pumpAndSettle();
+        expect(
+            find.bySemanticsLabel('${89 * 7919 % 1000} left'), findsOneWidget);
+      }
+    });
+  });
+
+  testWidgets('it shapes one text to mount, and one for each new value',
+      (tester) async {
+    Widget morph(String text) => page(TextMorph(text));
+    final before = ShapedText.debugShapeCount;
+    await tester.pumpWidget(morph('Autumn'));
+    expect(ShapedText.debugShapeCount, before + 1);
+    await tester.pumpWidget(morph('Winter'));
+    await tester.pump();
+    expect(ShapedText.debugShapeCount, before + 2);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpWidget(morph('Spring'));
+    expect(ShapedText.debugShapeCount, before + 3);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(morph('Spring')); // a parent rebuild
+    expect(ShapedText.debugShapeCount, before + 3);
+  });
+
+  testWidgets('an exchange is built once, not every frame', (tester) async {
+    Widget morph(String text, {Color ink = const Color(0xFF000000)}) =>
+        page(TextMorph(text, style: TextStyle(color: ink)));
+    await tester.pumpWidget(morph('Autumn'));
+    await tester.pumpWidget(morph('Winter!'));
+    final painter = paintOf(tester).painter;
+    final widths = <double>{};
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(paintOf(tester).painter, same(painter));
+      widths.add(widthOf(tester));
+    }
+    expect(widths.length, greaterThan(8), reason: 'the box moved all the same');
+    await tester.pumpWidget(morph('Winter!')); // a parent rebuild
+    expect(paintOf(tester).painter, same(painter));
+    // A new colour is painted, mid-flight, without shaping anything.
+    final shaped = ShapedText.debugShapeCount;
+    await tester.pumpWidget(morph('Winter!', ink: const Color(0xFFFF0000)));
+    expect(paintOf(tester).painter, isNot(same(painter)));
+    expect(ShapedText.debugShapeCount, shaped);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('it sits on the text baseline of its row', (tester) async {
+    await tester.pumpWidget(page(const Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: [
+        Text('Total', style: TextStyle(fontSize: 60)),
+        TextMorph('12,000'),
+        Text('IQD'),
+      ],
+    )));
+    // The same style on the same baseline: the same box.
+    final unit = tester.getRect(find.text('IQD'));
+    final value = tester.getRect(find.byType(TextMorph));
+    expect(value.top, closeTo(unit.top, 0.5));
+    expect(value.bottom, closeTo(unit.bottom, 0.5));
+  });
+
+  testWidgets(
+      'it is one height, whatever the script and with or without motion',
+      (tester) async {
+    // A stand-in font of other proportions for the Kurdish.
+    const style = TextStyle(
+        fontFamily: 'FlutterTest', fontFamilyFallback: ['Leraw'], fontSize: 30);
+    final heights = <double>{};
+    for (final reduce in [false, true]) {
+      for (final text in ['Sale', 'گەشت']) {
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester
+            .pumpWidget(page(TextMorph(text, style: style), reduce: reduce));
+        heights.add(tester.getSize(find.byType(TextMorph)).height);
+      }
+    }
+    expect(heights, {30.0});
+  }, skip: !haveLeraw);
+
+  testWidgets('it reads the bold-text setting and the locale', (tester) async {
+    ShapedText shown() => (paintOf(tester).painter as dynamic).to as ShapedText;
+    await tester.pumpWidget(
+        page(const TextMorph('Sale'), bold: true, locale: const Locale('ckb')));
+    await tester.pump();
+    expect(shown().painter.text!.style!.fontWeight, FontWeight.bold);
+    expect(shown().painter.locale, const Locale('ckb'));
+  });
+
+  testWidgets('an intro starts from nothing on the very first frame',
+      (tester) async {
+    final key = GlobalKey();
+    Widget morph({bool reduce = false}) => page(
+        RepaintBoundary(
+            key: key,
+            child: const TextMorph('Welcome', intro: true, duration: second)),
+        reduce: reduce);
+    await tester.pumpWidget(morph());
+    // The box opens from no width at all.
+    expect(tester.getSize(find.byType(TextMorph)).width, 0);
+    await tester.pump(second * 0.75);
+    final part = (await shoot(tester, key)).ink;
+    await tester.pumpAndSettle();
+    final whole = (await shoot(tester, key)).ink;
+    expect(part, inExclusiveRange(0, whole));
+    await tester.pumpWidget(page(const SizedBox()));
+    await tester.pumpWidget(morph(reduce: true));
+    expect((await shoot(tester, key)).ink, closeTo(whole, 2));
+  });
+
+  testWidgets('reduceMotion takes effect on a live label', (tester) async {
+    Widget morph(String text, {required bool reduce}) =>
+        page(TextMorph(text, reduceMotion: reduce, duration: second));
+    await tester.pumpWidget(morph('Autumn', reduce: false));
+    await tester.pumpWidget(morph('Winter', reduce: false));
+    await tester.pump();
+    await tester.pump(second * 0.3);
+    await tester.pumpWidget(morph('Winter', reduce: true));
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, 0);
+    expect(find.text('Winter'), findsOneWidget);
+    await tester.pumpWidget(morph('Spring', reduce: true));
+    expect(tester.binding.transientCallbackCount, 0);
+    await tester.pumpWidget(morph('Summer', reduce: false));
+    await tester.pump(second * 0.3);
+    expect(tester.takeException(), isNull);
+    expect(tester.binding.transientCallbackCount, greaterThan(0));
+    await tester.pumpAndSettle();
+  });
+
+  test('a letter that has folded away, or has yet to unfold, is not seen', () {
+    const fold = MorphStyle.fold();
+    final gone = UnitPose();
+    fold.exit(gone, 1, 20, true);
+    expect(gone.opacity, 0);
+    final coming = UnitPose();
+    fold.enter(coming, 0, 20, true);
+    expect(coming.opacity, 0);
+    final half = UnitPose();
+    fold.exit(half, 0.5, 20, true);
+    expect(half.opacity, greaterThan(0.8));
+  });
+}

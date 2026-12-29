@@ -47,7 +47,7 @@ class Highlight extends TextEffect {
   void apply(TextFrame frame, UnitSlice slice) {
     if (slice.isEmpty) return;
     final pieces = frame.shaped.lineRectsOf(slice.units);
-    final p = frame.progress;
+    final p = sweep ? frame.progress : 1.0;
     final rtl = frame.readsRtl(slice);
     frame.behind.add((canvas, f) {
       final paint = Paint()..color = color;
@@ -59,7 +59,9 @@ class Highlight extends TextEffect {
           rect.right + inflate.right,
           rect.bottom + inflate.bottom,
         );
-        final e = sweep ? curve.transform(staggered(p, i, pieces.length, stagger)) : 1.0;
+        final e = sweep
+            ? curve.transform(staggered(p, i, pieces.length, stagger))
+            : 1.0;
         if (e <= 0) continue;
         final w = full.width * e;
         final drawn = rtl
@@ -84,7 +86,8 @@ class Highlight extends TextEffect {
       other.stagger == stagger;
 
   @override
-  int get hashCode => Object.hash(color, radius, inflate, sweep, curve, stagger);
+  int get hashCode =>
+      Object.hash(color, radius, inflate, sweep, curve, stagger);
 }
 
 /// Where an [Underline] sits.
@@ -155,7 +158,7 @@ class Underline extends TextEffect {
   void apply(TextFrame frame, UnitSlice slice) {
     if (slice.isEmpty) return;
     final pieces = frame.shaped.lineRectsOf(slice.units);
-    final p = frame.progress;
+    final p = draw ? frame.progress : 1.0;
     final rtl = frame.readsRtl(slice);
     void painter(Canvas canvas, TextFrame f) {
       final paint = Paint()
@@ -165,7 +168,9 @@ class Underline extends TextEffect {
         ..style = PaintingStyle.stroke;
       for (var i = 0; i < pieces.length; i++) {
         final (band, rect) = pieces[i];
-        final e = draw ? curve.transform(staggered(p, i, pieces.length, stagger)) : 1.0;
+        final e = draw
+            ? curve.transform(staggered(p, i, pieces.length, stagger))
+            : 1.0;
         if (e <= 0) continue;
         final y = switch (position) {
           UnderlinePosition.baseline => band.baseline + gap + thickness / 2,

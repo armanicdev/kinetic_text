@@ -1,6 +1,8 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
 /// The grain of a piece of kinetic text — what a stagger counts, what a pose
@@ -45,9 +47,11 @@ class UnitBox {
   final int end;
 
   /// The union of the unit's glyph boxes, in the painter's coordinate space.
+  /// The last unit of a truncated text takes the ellipsis with it.
   final Rect rect;
 
-  /// Zero-based line the unit is laid out on.
+  /// Zero-based line the unit is laid out on — the first, for a long word
+  /// broken over several.
   final int line;
 
   /// Direction of the unit's own run (a Latin word inside an Arabic sentence
@@ -127,9 +131,16 @@ class LineBand {
 /// neighbours'. The twins stack back into the original pixel for pixel, and
 /// they are built lazily, the first time a unit moves.
 ///
-/// Immutable after construction. Expensive to build (one layout plus a box
-/// query per unit); cheap to paint. Re-shape only when an input changes, and
-/// [dispose] it when done — it owns native paragraphs.
+/// ## What it costs
+///
+/// One layout to build. The units are measured the first time something asks
+/// for them, so a text that only ever rests never pays for them. Each class
+/// twin is laid out and recorded once; every frame after that replays the
+/// recordings, so a frame costs the same however long the paragraph a letter
+/// belongs to.
+///
+/// Immutable after construction. Re-shape only when an input changes, and
+/// [dispose] it when done — it owns native paragraphs and pictures.
 class ShapedText {
   /// How many times [shape] has run — a test hook for asserting that a
   /// rebuild did NOT re-lay the paragraph out.
@@ -146,26 +157,11 @@ class ShapedText {
     required this.painter,
     required this.text,
     required this.unit,
-    required this.units,
-    required this.lines,
     required this.direction,
     required this.runRanges,
-    required List<Rect> cells,
-    required List<int> classes,
-    required List<TextDirection?> unitDirections,
-    required bool decorated,
     required TextPainter Function(InlineSpan span) relayout,
-  })  : _cells = cells,
-        _classes = classes,
-        _unitDirections = unitDirections,
-        _decorated = decorated,
-        _relayout = relayout,
-        classCount = classes.isEmpty ? 0 : classes.reduce(math.max) + 1 {
-    _members = List.generate(classCount, (_) => <int>[]);
-    for (var i = 0; i < classes.length; i++) {
-      _members[classes[i]].add(i);
-    }
-  }
+  })  : _relayout = relayout,
+        _decorated = _isDecorated(painter.text!);
 
   /// Shape [span] between [minWidth] and [maxWidth] and index its units.
   ///
@@ -202,45 +198,12 @@ class ShapedText {
           locale: locale,
           textHeightBehavior: textHeightBehavior,
         )..layout(minWidth: minWidth, maxWidth: maxWidth);
-    final painter = relayout(span);
-
-    final metrics = painter.computeLineMetrics();
-    final lines = <LineBand>[];
-    for (var i = 0; i < metrics.length; i++) {
-      final m = metrics[i];
-      final top = m.baseline - m.ascent;
-      lines.add(LineBand(
-        index: i,
-        top: top,
-        bottom: top + m.height,
-        baseline: m.baseline,
-        left: m.left,
-        right: m.left + m.width,
-      ));
-    }
-
-    final units = switch (unit) {
-      TextUnit.grapheme =>
-        _mergeLigatures(painter, _graphemeUnits(painter, text, lines)),
-      TextUnit.word => _wordUnits(painter, text, lines),
-      TextUnit.line => _lineUnits(painter, text, lines),
-    };
-    final cells = [for (final u in units) _cellFor(u, lines)];
-
     return ShapedText._(
-      painter: painter,
+      painter: relayout(span),
       text: text,
       unit: unit,
-      units: List.unmodifiable(units),
-      lines: List.unmodifiable(lines),
       direction: direction,
       runRanges: List.unmodifiable(runRanges),
-      cells: cells,
-      classes: _classify(units, cells),
-      unitDirections: [
-        for (final u in units) directionOf(text.substring(u.start, u.end)),
-      ],
-      decorated: _isDecorated(span),
       relayout: relayout,
     );
   }
@@ -249,11 +212,9 @@ class ShapedText {
   final TextPainter painter;
 
   final TextPainter Function(InlineSpan span) _relayout;
-  final List<Rect> _cells;
-  final List<int> _classes;
-  late final List<List<int>> _members;
-  final List<TextDirection?> _unitDirections;
-  final bool _decorated;
+
+  /// Whether any span carries a decoration or a background.
+  bool _decorated;
 
   /// The plain text.
   final String text;
@@ -261,21 +222,35 @@ class ShapedText {
   /// The grain the units were cut at.
   final TextUnit unit;
 
-  /// Every unit, in reading order.
-  final List<UnitBox> units;
-
-  /// Every laid-out line, top to bottom.
-  final List<LineBand> lines;
-
   /// The paragraph's direction.
   final TextDirection direction;
 
   /// The caller's run ranges (code units), in order.
   final List<(int, int)> runRanges;
 
+  late final List<ui.LineMetrics> _metrics = painter.computeLineMetrics();
+
+  /// Every laid-out line, top to bottom.
+  late final List<LineBand> lines = List.unmodifiable([
+    for (final (i, m) in _metrics.indexed)
+      LineBand(
+        index: i,
+        top: m.baseline - m.ascent,
+        bottom: m.baseline - m.ascent + m.height,
+        baseline: m.baseline,
+        left: m.left,
+        right: m.left + m.width,
+      ),
+  ]);
+
+  late final _Geometry _geometry = _Measure(this).read();
+
+  /// Every unit, in reading order.
+  List<UnitBox> get units => _geometry.units;
+
   /// How many classes the units fall into — how many twins a frame with a
   /// moving unit draws the resting text from.
-  final int classCount;
+  int get classCount => _geometry.members.length;
 
   /// The laid-out size.
   Size get size => painter.size;
@@ -304,7 +279,7 @@ class ShapedText {
 
   /// The class of unit [index]: units of one class are far enough apart that
   /// none reaches into another's [cellOf].
-  int classOf(int index) => _classes[index];
+  int classOf(int index) => _geometry.classes[index];
 
   /// Indices of the units that overlap the code-unit range `[start, end)`.
   List<int> unitsInRange(int start, int end) => [
@@ -320,33 +295,50 @@ class ShapedText {
 
   /// The tightest rect around a set of units, or [Rect.zero] when empty.
   Rect boundsOf(Iterable<int> indices) {
-    Rect? r;
-    for (final i in indices) {
-      final b = units[i].rect;
-      r = r == null ? b : r.expandToInclude(b);
-    }
-    return r ?? Rect.zero;
+    final units = this.units;
+    return _around(indices, (i) => units[i].rect);
   }
 
   /// The rect around the [cellOf] every unit of [indices] — all the ink they
   /// can own — or [Rect.zero] when empty.
   Rect cellsOf(Iterable<int> indices) {
-    Rect? r;
+    final cells = _geometry.cells;
+    return _around(indices, (i) => cells[i]);
+  }
+
+  static Rect _around(Iterable<int> indices, Rect Function(int i) rectOf) {
+    var left = double.infinity;
+    var top = double.infinity;
+    var right = double.negativeInfinity;
+    var bottom = double.negativeInfinity;
     for (final i in indices) {
-      final b = _cells[i];
-      r = r == null ? b : r.expandToInclude(b);
+      final r = rectOf(i);
+      if (r.left < left) left = r.left;
+      if (r.top < top) top = r.top;
+      if (r.right > right) right = r.right;
+      if (r.bottom > bottom) bottom = r.bottom;
     }
-    return r ?? Rect.zero;
+    return left > right ? Rect.zero : Rect.fromLTRB(left, top, right, bottom);
   }
 
   /// The units of [indices] grouped by line, each group's tight rect — what a
   /// highlight or an underline draws, one piece per wrapped line.
   List<(LineBand, Rect)> lineRectsOf(Iterable<int> indices) {
     final byLine = <int, Rect>{};
+    void add(int line, Rect rect) {
+      final r = byLine[line];
+      byLine[line] = r == null ? rect : r.expandToInclude(rect);
+    }
+
     for (final i in indices) {
-      final u = units[i];
-      byLine.update(u.line, (r) => r.expandToInclude(u.rect),
-          ifAbsent: () => u.rect);
+      final pieces = _geometry.pieces[i];
+      if (pieces == null) {
+        add(units[i].line, units[i].rect);
+      } else {
+        for (final (line, rect) in pieces) {
+          add(line, rect);
+        }
+      }
     }
     final keys = byLine.keys.toList()..sort();
     return [for (final k in keys) (lines[k], byLine[k]!)];
@@ -357,20 +349,21 @@ class ShapedText {
   /// and below — open a full line past the paragraph's top and bottom edges,
   /// where nothing else lives.
   Rect cellOf(UnitBox u, {double scale = 1}) {
-    final cell = _cells[u.index];
+    final cell = _geometry.cells[u.index];
     if (scale <= 1) return cell;
     final hw = cell.width / 2 * scale;
     final cx = cell.center.dx;
     return Rect.fromLTRB(cx - hw, cell.top, cx + hw, cell.bottom);
   }
 
+  late final double _tallestLine =
+      lines.fold(0.0, (h, l) => math.max(h, l.height));
+
   /// Bounds generous enough for a resting paragraph and every cell: the
   /// paragraph plus a line height on every side. The compositor grows this
   /// further for whatever the current frame's poses actually reach.
-  Rect get paintBounds {
-    final grow = lines.isEmpty ? 0.0 : lines.map((l) => l.height).reduce(math.max);
-    return Rect.fromLTRB(-grow, -grow, width + grow, height + grow);
-  }
+  Rect get paintBounds => Rect.fromLTRB(-_tallestLine, -_tallestLine,
+      width + _tallestLine, height + _tallestLine);
 
   /// The direction the units of [indices] READ in — the direction of their
   /// first strong character (a letter), or the paragraph's direction when
@@ -378,7 +371,7 @@ class ShapedText {
   /// reads right to left; a sweep over it should too.
   TextDirection readingDirectionOf(Iterable<int> indices) {
     for (final i in indices) {
-      final d = _unitDirections[i];
+      final d = _geometry.directionOfUnit(i, text);
       if (d != null) return d;
     }
     return direction;
@@ -386,64 +379,95 @@ class ShapedText {
 
   // --- twins -----------------------------------------------------------------
 
-  final Map<Object, TextPainter> _twins = {};
-  (double, Color?)? _strokeKey;
+  /// Twins asked for by name ([classTwin]); the compositor only keeps [_inks].
+  final Map<int, TextPainter> _twins = {};
+
+  /// Per class: its twin's drawing, recorded once and replayed every frame.
+  /// Walking a paragraph costs its whole length; replaying a recording under a
+  /// clip costs the letters inside the clip.
+  final Map<int, ui.Picture> _inks = {};
+  ui.Picture? _decorInk;
+
+  /// Outlines by stroke, the least recently drawn first. A few are kept at
+  /// once — two words traced in two colours, a focus ring under a reveal — and
+  /// a stroke whose colour is animated from outside never piles up.
+  final Map<(double, Color?), _Stroke> _strokes = {};
+  static const int _maxStrokes = 4;
 
   /// The paragraph with only class [cls]'s units inked — each in its own
   /// style — and every other code unit transparent. Same layout, same joins.
-  TextPainter classTwin(int cls) => _twins.putIfAbsent(
-        ('ink', cls),
-        () => _relayout(_Reink(_maskOf(cls), stripDecor: _decorated)
-            .span(painter.text!, _Ink.root)),
-      );
+  TextPainter classTwin(int cls) => _twins[cls] ??= _layTwin(cls);
 
   /// The same paragraph laid out again with every glyph's ink replaced by a
   /// stroke of [width] — in [color], or in each span's own ink when [color]
   /// is null — so an effect can draw a unit's OUTLINE. Built once per (width,
   /// colour) and owned by this object.
-  TextPainter strokedTwin({required double width, Color? color}) =>
-      _strokeTwin(null, width, color);
+  TextPainter strokedTwin({required double width, Color? color}) {
+    final stroke = _strokeOf(width, color);
+    return stroke.twin ??= _layStroke(null, width, color);
+  }
 
-  TextPainter _strokeTwin(int? cls, double width, Color? color) {
-    final key = (width, color);
-    if (_strokeKey != key) {
-      _twins.removeWhere((k, p) {
-        final stale = k is (String, int?) && k.$1 == 'stroke';
-        if (stale) p.dispose();
-        return stale;
-      });
-      _strokeKey = key;
-    }
-    return _twins.putIfAbsent(
-      ('stroke', cls),
-      () => _relayout(
-        _Reink(cls == null ? null : _maskOf(cls),
-                stroke: width, strokeColor: color, stripDecor: true)
+  TextPainter _layTwin(int cls) => _relayout(
+        _Reink(codeClasses: _geometry.codeClasses, cls: cls, plain: _decorated)
             .span(painter.text!, _Ink.root),
-      ),
-    );
+      );
+
+  TextPainter _layStroke(int? cls, double width, Color? color) => _relayout(
+        _Reink(
+          codeClasses: cls == null ? null : _geometry.codeClasses,
+          cls: cls ?? 0,
+          stroke: width,
+          strokeColor: color,
+          plain: true,
+        ).span(painter.text!, _Ink.root),
+      );
+
+  _Stroke _strokeOf(double width, Color? color) {
+    final key = (width, color);
+    final stroke = _strokes.remove(key) ?? _Stroke();
+    _strokes[key] = stroke; // the most recently drawn goes last
+    if (_strokes.length > _maxStrokes) {
+      _strokes.remove(_strokes.keys.first)!.dispose();
+    }
+    return stroke;
+  }
+
+  ui.Picture _inkOf(int cls) {
+    final kept = _inks[cls];
+    if (kept != null) return kept;
+    final twin = _twins[cls];
+    return _inks[cls] =
+        twin != null ? _record(twin) : _recordOnce(_layTwin(cls));
+  }
+
+  ui.Picture _strokeInkOf(int? cls, double width, Color? color) {
+    final stroke = _strokeOf(width, color);
+    return stroke.inks[cls] ??= cls == null && stroke.twin != null
+        ? _record(stroke.twin!)
+        : _recordOnce(_layStroke(cls, width, color));
+  }
+
+  static ui.Picture _record(TextPainter painter) {
+    final recorder = ui.PictureRecorder();
+    painter.paint(Canvas(recorder), Offset.zero);
+    return recorder.endRecording();
+  }
+
+  /// Record [painter] and let it go: the recording holds the glyphs it needs.
+  static ui.Picture _recordOnce(TextPainter painter) {
+    final picture = _record(painter);
+    painter.dispose();
+    return picture;
   }
 
   /// Decorations and backgrounds only — no glyph ink — in the original's own
   /// style blocks, so an underline or a highlight colour behind moving
   /// letters is drawn once, exactly, and stays on the line.
-  TextPainter? get _decorTwin => !_decorated
-      ? null
-      : _twins.putIfAbsent(
-          'decor',
-          () => _relayout(_Reink(null, decorOnly: true)
-              .span(painter.text!, _Ink.root)),
-        );
-
-  List<bool> _maskOf(int cls) {
-    final mask = List<bool>.filled(text.length, false);
-    for (final i in _members[cls]) {
-      final u = units[i];
-      for (var c = u.start; c < u.end && c < mask.length; c++) {
-        mask[c] = true;
-      }
-    }
-    return mask;
+  void _paintDecorations(Canvas canvas) {
+    if (!_decorated) return;
+    canvas.drawPicture(_decorInk ??= _recordOnce(_relayout(
+      _Reink(decorOnly: true).span(painter.text!, _Ink.root),
+    )));
   }
 
   /// Paint exactly the ink of the units of [indices], at rest — their tails
@@ -455,16 +479,20 @@ class ShapedText {
     double? stroke,
     Color? strokeColor,
   }) {
+    final geometry = _geometry;
+    final seen = Uint8List(geometry.units.length);
     final byClass = <int, List<int>>{};
     var count = 0;
     for (final i in indices) {
-      byClass.putIfAbsent(_classes[i], () => <int>[]).add(i);
+      if (seen[i] != 0) continue;
+      seen[i] = 1;
+      (byClass[geometry.classes[i]] ??= <int>[]).add(i);
       count++;
     }
     if (count == 0) return;
-    if (count >= units.length) {
+    if (count == seen.length) {
       if (stroke != null) {
-        strokedTwin(width: stroke, color: strokeColor).paint(canvas, Offset.zero);
+        canvas.drawPicture(_strokeInkOf(null, stroke, strokeColor));
         return;
       }
       if (!_decorated) {
@@ -473,19 +501,25 @@ class ShapedText {
       }
     }
     for (final MapEntry(key: cls, value: members) in byClass.entries) {
+      final ink =
+          stroke == null ? _inkOf(cls) : _strokeInkOf(cls, stroke, strokeColor);
+      if (members.length == geometry.members[cls].length) {
+        canvas.drawPicture(ink); // the whole class: nothing to cut away
+        continue;
+      }
       canvas.save();
+      // Hard edges throughout: no ink of this class crosses one, and an
+      // aligned rect without antialiasing costs the GPU nothing to clip to.
       if (members.length == 1) {
-        canvas.clipRect(_cells[members.first]);
+        canvas.clipRect(geometry.cells[members.first], doAntiAlias: false);
       } else {
         final area = Path();
         for (final i in members) {
-          area.addRect(_cells[i]);
+          area.addRect(geometry.cells[i]);
         }
-        canvas.clipPath(area);
+        canvas.clipPath(area, doAntiAlias: false);
       }
-      final twin =
-          stroke == null ? classTwin(cls) : _strokeTwin(cls, stroke, strokeColor);
-      twin.paint(canvas, Offset.zero);
+      canvas.drawPicture(ink);
       canvas.restore();
     }
   }
@@ -498,35 +532,53 @@ class ShapedText {
       painter.paint(canvas, Offset.zero);
       return;
     }
-    _decorTwin?.paint(canvas, Offset.zero);
-    for (var c = 0; c < classCount; c++) {
-      final members = _members[c];
+    _paintDecorations(canvas);
+    final geometry = _geometry;
+    for (var c = 0; c < geometry.members.length; c++) {
+      final members = geometry.members[c];
       var cut = 0;
       for (final i in members) {
         if (skip[i]) cut++;
       }
       if (cut == members.length) continue; // the whole class is elsewhere
-      final twin = classTwin(c);
       if (cut == 0) {
-        twin.paint(canvas, Offset.zero);
+        canvas.drawPicture(_inkOf(c));
         continue;
       }
       canvas.save();
       for (final i in members) {
-        if (skip[i]) canvas.clipRect(_cells[i], clipOp: ui.ClipOp.difference);
+        if (skip[i]) {
+          canvas.clipRect(geometry.cells[i],
+              clipOp: ui.ClipOp.difference, doAntiAlias: false);
+        }
       }
-      twin.paint(canvas, Offset.zero);
+      canvas.drawPicture(_inkOf(c));
       canvas.restore();
     }
   }
 
-  /// Free the native paragraphs. The object must not be painted afterwards.
-  void dispose() {
-    painter.dispose();
+  void _dropInk() {
     for (final p in _twins.values) {
       p.dispose();
     }
     _twins.clear();
+    for (final p in _inks.values) {
+      p.dispose();
+    }
+    _inks.clear();
+    _decorInk?.dispose();
+    _decorInk = null;
+    for (final s in _strokes.values) {
+      s.dispose();
+    }
+    _strokes.clear();
+  }
+
+  /// Free the native paragraphs and pictures. The object must not be painted
+  /// afterwards.
+  void dispose() {
+    painter.dispose();
+    _dropInk();
   }
 
   // --- direction -------------------------------------------------------------
@@ -576,41 +628,6 @@ class ShapedText {
       (r >= 0x10800 && r <= 0x10FFF) ||
       (r >= 0x1E800 && r <= 0x1EFFF);
 
-  // --- unit indexing ---------------------------------------------------------
-
-  static Rect _cellFor(UnitBox u, List<LineBand> lines) {
-    final line = lines[u.line];
-    final m = line.height * overhang;
-    final top = u.line == 0 ? line.top - line.height : line.top - m;
-    final bottom =
-        u.line == lines.length - 1 ? line.bottom + line.height : line.bottom + m;
-    return Rect.fromLTRB(u.rect.left - m, top, u.rect.right + m, bottom);
-  }
-
-  /// Greedy colouring: a unit takes the lowest class no earlier unit whose
-  /// cell overlaps its own already holds. On one line that is optimal (an
-  /// interval graph); across lines it stays small.
-  static List<int> _classify(List<UnitBox> units, List<Rect> cells) {
-    final classes = List<int>.filled(units.length, 0);
-    final byLine = <int, List<int>>{};
-    for (final u in units) {
-      final cell = cells[u.index];
-      final taken = <int>{};
-      for (var l = u.line - 2; l <= u.line + 2; l++) {
-        for (final j in byLine[l] ?? const <int>[]) {
-          if (cells[j].overlaps(cell)) taken.add(classes[j]);
-        }
-      }
-      var k = 0;
-      while (taken.contains(k)) {
-        k++;
-      }
-      classes[u.index] = k;
-      byLine.putIfAbsent(u.line, () => <int>[]).add(u.index);
-    }
-    return classes;
-  }
-
   static bool _isDecorated(InlineSpan span) {
     var found = false;
     span.visitChildren((s) {
@@ -625,20 +642,280 @@ class ShapedText {
     });
     return found;
   }
+}
 
-  static Rect? _unionBoxes(List<ui.TextBox> boxes) {
-    if (boxes.isEmpty) return null;
-    var r = boxes.first.toRect();
-    for (final b in boxes.skip(1)) {
-      r = r.expandToInclude(b.toRect());
-    }
-    return r;
+/// What this package's own widgets ask of a [ShapedText] and nobody else needs
+/// to. Hidden from the package's exports.
+extension ShapedTextInternals on ShapedText {
+  /// Whether an underline or a background is drawn apart from the letters.
+  bool get hasDecorations => _decorated;
+
+  /// The height of the tallest line.
+  double get tallestLine => _tallestLine;
+
+  /// Paint one unit at rest, whole: [ShapedText.paintUnits] for the letter
+  /// that is about to move, with nothing to collect or group.
+  void paintUnit(Canvas canvas, int index) {
+    canvas.save();
+    canvas.clipRect(_geometry.cells[index], doAntiAlias: false);
+    canvas.drawPicture(_inkOf(_geometry.classes[index]));
+    canvas.restore();
   }
 
-  static int _lineAt(List<LineBand> lines, Rect r) {
-    final cy = r.center.dy;
+  /// Lay the text out for another width and tell whether every glyph stayed
+  /// where it was — a one-line label in a box that is resizing. When it did,
+  /// units and recordings are all still good; when it did not, this object is
+  /// spent and the text must be shaped again.
+  bool refit({required double minWidth, required double maxWidth}) {
+    final before = _metrics; // read before the painter moves on
+    painter.layout(minWidth: minWidth, maxWidth: maxWidth);
+    return listEquals(painter.computeLineMetrics(), before);
+  }
+
+  /// Take on the ink of [span], which differs from the current one in paint
+  /// only (a colour, a decoration). Nothing is measured again.
+  void reink(InlineSpan span) {
+    assert(
+      painter.text!.compareTo(span).index <= RenderComparison.paint.index,
+      'only paint may differ',
+    );
+    painter.text = span;
+    _decorated = ShapedText._isDecorated(span);
+    _dropInk();
+  }
+}
+
+/// One stroke's outlines: the whole text's twin if it was asked for by name,
+/// and a recording per class (null = the whole text).
+class _Stroke {
+  TextPainter? twin;
+  final Map<int?, ui.Picture> inks = {};
+
+  void dispose() {
+    twin?.dispose();
+    for (final p in inks.values) {
+      p.dispose();
+    }
+  }
+}
+
+/// Where everything is: the units, the cells their ink is cut from and the
+/// classes that keep neighbours apart.
+class _Geometry {
+  _Geometry({
+    required this.units,
+    required this.pieces,
+    required this.cells,
+    required this.classes,
+    required this.members,
+    required this.codeClasses,
+  }) : _directions = Uint8List(units.length);
+
+  final List<UnitBox> units;
+
+  /// The units laid out over several lines, as one rect per line.
+  final Map<int, List<(int, Rect)>> pieces;
+  final List<Rect> cells;
+
+  /// Per unit, its class.
+  final List<int> classes;
+
+  /// Per class, its units.
+  final List<List<int>> members;
+
+  /// Per code unit of the text, the class that inks it, or -1.
+  final Int32List codeClasses;
+
+  /// Per unit: 0 not looked at yet, 1 no letter, 2 left to right, 3 right to
+  /// left. Only the first letters of a slice are ever asked.
+  final Uint8List _directions;
+
+  TextDirection? directionOfUnit(int i, String text) {
+    if (_directions[i] == 0) {
+      final d =
+          ShapedText.directionOf(text.substring(units[i].start, units[i].end));
+      _directions[i] = d == null ? 1 : (d == TextDirection.ltr ? 2 : 3);
+    }
+    return switch (_directions[i]) {
+      2 => TextDirection.ltr,
+      3 => TextDirection.rtl,
+      _ => null,
+    };
+  }
+}
+
+/// Reads a [_Geometry] off a laid-out paragraph.
+class _Measure {
+  _Measure(this.shaped)
+      : painter = shaped.painter,
+        text = shaped.text,
+        lines = shaped.lines;
+
+  final ShapedText shaped;
+  final TextPainter painter;
+  final String text;
+  final List<LineBand> lines;
+  final List<UnitBox> units = [];
+  final Map<int, List<(int, Rect)>> pieces = {};
+
+  _Geometry read() {
+    switch (shaped.unit) {
+      case TextUnit.grapheme:
+        _graphemes();
+        _joinLigatures();
+      case TextUnit.word:
+        _words();
+      case TextUnit.line:
+        _lines();
+    }
+    _adoptEllipsis();
+    final cells = [for (final u in units) _cellFor(u)];
+    final classes = _classify(cells);
+    final members = <List<int>>[];
+    for (var i = 0; i < classes.length; i++) {
+      while (members.length <= classes[i]) {
+        members.add(<int>[]);
+      }
+      members[classes[i]].add(i);
+    }
+    // Everything up to the next unit goes with this one: the space after it
+    // (which has no ink), a mark with no width of its own, and the ellipsis,
+    // which the engine sets in the style of the last character it follows.
+    final codeClasses = Int32List(text.length)..fillRange(0, text.length, -1);
+    for (var i = 0; i < units.length; i++) {
+      final end = i + 1 < units.length ? units[i + 1].start : text.length;
+      codeClasses.fillRange(units[i].start, end, classes[i]);
+    }
+    return _Geometry(
+      units: List.unmodifiable(units),
+      pieces: pieces,
+      cells: cells,
+      classes: classes,
+      members: members,
+      codeClasses: codeClasses,
+    );
+  }
+
+  List<ui.TextBox> _boxes(int start, int end) => painter.getBoxesForSelection(
+        TextSelection(baseOffset: start, extentOffset: end),
+        boxHeightStyle: ui.BoxHeightStyle.max,
+      );
+
+  /// Add the unit `[start, end)`, or return false when it has no box: it is
+  /// past the last line shown, or it has no width.
+  bool _add(int start, int end) {
+    final boxes = _boxes(start, end);
+    if (boxes.isEmpty) return false;
+    var rect = boxes.first.toRect();
+    var line = _lineAt(rect);
+    if (boxes.length > 1) {
+      final byLine = <int, Rect>{line: rect};
+      for (final b in boxes.skip(1)) {
+        final r = b.toRect();
+        rect = rect.expandToInclude(r);
+        byLine.update(_lineAt(r), (held) => held.expandToInclude(r),
+            ifAbsent: () => r);
+      }
+      if (byLine.length > 1) {
+        // A long word broken over several lines.
+        final held = byLine.keys.toList()..sort();
+        line = held.first;
+        pieces[units.length] = [for (final l in held) (l, byLine[l]!)];
+      }
+    }
+    if (rect.width <= 0) {
+      pieces.remove(units.length);
+      return false;
+    }
+    units.add(UnitBox(
+      index: units.length,
+      start: start,
+      end: end,
+      rect: rect,
+      line: line,
+      direction: boxes.first.direction,
+    ));
+    return true;
+  }
+
+  /// How many units in a row may come back without a box before the rest of
+  /// the text is taken to be past the last line shown.
+  static const int _patience = 16;
+
+  void _graphemes() {
+    final truncated = painter.didExceedMaxLines;
+    var offset = 0;
+    var missing = 0;
+    for (final g in text.characters) {
+      final start = offset;
+      offset += g.length;
+      if (_isSpace(g)) continue;
+      if (_add(start, offset)) {
+        missing = 0;
+      } else if (truncated && ++missing >= _patience) {
+        return;
+      }
+    }
+  }
+
+  void _words() {
+    final truncated = painter.didExceedMaxLines;
+    var offset = 0;
+    var missing = 0;
+    int? wordStart;
+    // False once the rest of the text is hidden.
+    bool close(int end) {
+      final start = wordStart;
+      wordStart = null;
+      if (start == null || _add(start, end)) {
+        if (start != null) missing = 0;
+        return true;
+      }
+      return !truncated || ++missing < _patience;
+    }
+
+    for (final g in text.characters) {
+      final start = offset;
+      offset += g.length;
+      if (!_isSpace(g)) {
+        wordStart ??= start;
+      } else if (!close(start)) {
+        return;
+      }
+    }
+    close(offset);
+  }
+
+  void _lines() {
     for (final l in lines) {
-      if (cy >= l.top && cy < l.bottom) return l.index;
+      final probe = Offset((l.left + l.right) / 2, (l.top + l.bottom) / 2);
+      final pos = painter.getPositionForOffset(probe);
+      final range = painter.getLineBoundary(pos);
+      if (!range.isValid || range.isCollapsed) continue;
+      // Trim trailing whitespace so the box hugs the ink.
+      var end = range.end;
+      while (end > range.start && _isSpace(text[end - 1])) {
+        end--;
+      }
+      if (end > range.start) _add(range.start, end);
+    }
+  }
+
+  static bool _isSpace(String grapheme) {
+    if (grapheme.length == 1) {
+      final c = grapheme.codeUnitAt(0);
+      if (c > 0x20 && c < 0x7F) return false;
+    }
+    return grapheme.trim().isEmpty;
+  }
+
+  int _lineHint = 0;
+
+  int _lineAt(Rect r) {
+    final cy = r.center.dy;
+    // Units come in reading order: the line of the last one, or the next.
+    for (var i = math.max(0, _lineHint - 1); i < lines.length; i++) {
+      if (cy >= lines[i].top && cy < lines[i].bottom) return _lineHint = i;
     }
     // Between bands (rounding) or past the last: nearest by centre.
     var best = 0;
@@ -653,139 +930,251 @@ class ShapedText {
     return best;
   }
 
-  static UnitBox? _unitFor(
-    TextPainter painter,
-    List<LineBand> lines,
-    int index,
-    int start,
-    int end,
-  ) {
-    final boxes = painter.getBoxesForSelection(
-      TextSelection(baseOffset: start, extentOffset: end),
-      boxHeightStyle: ui.BoxHeightStyle.max,
-    );
-    final rect = _unionBoxes(boxes);
-    if (rect == null || rect.width <= 0) return null;
-    return UnitBox(
-      index: index,
-      start: start,
-      end: end,
-      rect: rect,
-      line: _lineAt(lines, rect),
-      direction: boxes.first.direction,
-    );
-  }
+  // --- ligatures -------------------------------------------------------------
 
-  static bool _isSpace(String grapheme) => grapheme.trim().isEmpty;
-
-  static List<UnitBox> _graphemeUnits(
-    TextPainter painter,
-    String text,
-    List<LineBand> lines,
-  ) {
-    final out = <UnitBox>[];
-    var offset = 0;
-    for (final g in text.characters) {
-      final start = offset;
-      final end = offset + g.length;
-      offset = end;
-      if (_isSpace(g)) continue;
-      final u = _unitFor(painter, lines, out.length, start, end);
-      if (u != null) out.add(u);
+  /// Graphemes the font set as ONE glyph (`ffi`, a lam-alef) are one unit:
+  /// split, each would carry a slice of the others.
+  ///
+  /// The engine does not say which graphemes share a glyph. It does share the
+  /// glyph's width out between them, evenly by their length in UTF-8 — so
+  /// neighbours with even shares are the suspects, and the proof is the same
+  /// text laid out with its ligatures turned off: letters that take another
+  /// width there were not themselves here. Most labels have no suspects, and
+  /// pay nothing.
+  void _joinLigatures() {
+    if (units.length < 2) return;
+    final joined = Uint8List(units.length); // 1 = one glyph with the next unit
+    TextPainter? apart;
+    double? apartWidth(UnitBox u) {
+      final boxes = (apart ??=
+              shaped._relayout(_withoutLigatures(painter.text!)))
+          .getBoxesForSelection(
+        TextSelection(baseOffset: u.start, extentOffset: u.end),
+      );
+      if (boxes.isEmpty) return null;
+      return boxes.fold<double>(0, (w, b) => w + b.right - b.left);
     }
-    return out;
-  }
 
-  /// Graphemes the font set as ONE glyph (a ligature: `fi`, a lam-alef) are
-  /// one unit — split, each half would carry a sliver of the other.
-  static List<UnitBox> _mergeLigatures(TextPainter painter, List<UnitBox> units) {
-    if (units.length < 2) return units;
-    final out = <UnitBox>[];
+    bool changes(UnitBox u) {
+      final w = apartWidth(u);
+      return w != null && (w - u.rect.width).abs() > 0.01;
+    }
+
+    var any = false;
+    for (var i = 0; i + 1 < units.length; i++) {
+      final a = units[i];
+      final b = units[i + 1];
+      if (!_evenShares(a, b) || !changes(a) || !changes(b)) continue;
+      joined[i] = 1;
+      any = true;
+    }
+    apart?.dispose();
+    if (!any) return;
+
+    final merged = <UnitBox>[];
     var i = 0;
     while (i < units.length) {
-      var u = units[i];
-      var j = i + 1;
-      final range =
-          painter.getClosestGlyphForOffset(u.rect.center)?.graphemeClusterCodeUnitRange;
-      if (range != null && range.start <= u.start && range.end > u.end) {
-        while (j < units.length &&
-            units[j].start < range.end &&
-            units[j].line == u.line) {
-          u = UnitBox(
-            index: u.index,
-            start: u.start,
-            end: units[j].end,
-            rect: u.rect.expandToInclude(units[j].rect),
-            line: u.line,
-            direction: u.direction,
-          );
-          j++;
+      final first = units[i];
+      var last = first;
+      var rect = first.rect;
+      while (joined[i] == 1) {
+        last = units[++i];
+        rect = rect.expandToInclude(last.rect);
+      }
+      i++;
+      merged.add(UnitBox(
+        index: merged.length,
+        start: first.start,
+        end: last.end,
+        rect: rect,
+        line: first.line,
+        direction: first.direction,
+      ));
+    }
+    units
+      ..clear()
+      ..addAll(merged);
+  }
+
+  bool _evenShares(UnitBox a, UnitBox b) {
+    if (a.end != b.start || a.line != b.line || a.direction != b.direction) {
+      return false;
+    }
+    // Figures are never set as one glyph, and in most fonts are all as wide.
+    if (_isFigure(a) && _isFigure(b)) return false;
+    final gap = a.direction == TextDirection.ltr
+        ? b.rect.left - a.rect.right
+        : a.rect.left - b.rect.right;
+    if (gap.abs() > 0.01) return false;
+    final share = a.rect.width / _utf8Length(a.start, a.end);
+    return (share * _utf8Length(b.start, b.end) - b.rect.width).abs() < 0.01;
+  }
+
+  bool _isFigure(UnitBox u) {
+    final c = text.codeUnitAt(u.start);
+    return u.end - u.start == 1 && c >= 0x30 && c <= 0x39;
+  }
+
+  int _utf8Length(int start, int end) {
+    var n = 0;
+    for (final r in text.substring(start, end).runes) {
+      n += r < 0x80 ? 1 : (r < 0x800 ? 2 : (r < 0x10000 ? 3 : 4));
+    }
+    return n;
+  }
+
+  static const List<ui.FontFeature> _ligaturesOff = [
+    ui.FontFeature.disable('liga'),
+    ui.FontFeature.disable('clig'),
+    ui.FontFeature.disable('rlig'),
+    ui.FontFeature.disable('dlig'),
+    ui.FontFeature.disable('hlig'),
+  ];
+
+  /// [span] with its ligatures turned off, whatever features its styles set.
+  static InlineSpan _withoutLigatures(InlineSpan span) {
+    InlineSpan walk(InlineSpan s, {required bool root}) {
+      if (s is! TextSpan) return s;
+      final style = s.style;
+      final own = style?.fontFeatures;
+      return TextSpan(
+        text: s.text,
+        style: root || own != null
+            ? (style ?? const TextStyle())
+                .copyWith(fontFeatures: [...?own, ..._ligaturesOff])
+            : style,
+        locale: s.locale,
+        children: [
+          for (final c in s.children ?? const <InlineSpan>[])
+            walk(c, root: false),
+        ],
+      );
+    }
+
+    return walk(span, root: true);
+  }
+
+  // --- the ellipsis ----------------------------------------------------------
+
+  /// The ellipsis has no characters in the text. It belongs to the last unit
+  /// and moves with it. The engine already counts it into the last letter's
+  /// box — unless the text was cut after a space, whose box has it instead.
+  void _adoptEllipsis() {
+    if (units.isEmpty || painter.ellipsis == null) return;
+    if (!painter.didExceedMaxLines) return;
+    final last = units.last;
+    if (last.end >= text.length) return;
+    final held = pieces[last.index] ?? [(last.line, last.rect)];
+    final byLine = {for (final (l, r) in held) l: r};
+    var grown = false;
+    for (final b in _boxes(last.end, text.length)) {
+      final r = b.toRect();
+      if (r.width <= 0) continue;
+      byLine.update(_lineAt(r), (had) => had.expandToInclude(r),
+          ifAbsent: () => r);
+      grown = true;
+    }
+    if (!grown) return;
+    final keys = byLine.keys.toList()..sort();
+    if (keys.length > 1) {
+      pieces[last.index] = [for (final l in keys) (l, byLine[l]!)];
+    }
+    units.last = UnitBox(
+      index: last.index,
+      start: last.start,
+      end: last.end,
+      rect: byLine.values.reduce((a, b) => a.expandToInclude(b)),
+      line: keys.first,
+      direction: last.direction,
+    );
+  }
+
+  // --- cells and classes -----------------------------------------------------
+
+  Rect _cellFor(UnitBox u) {
+    final first = lines[u.line];
+    final last = lines[pieces[u.index]?.last.$1 ?? u.line];
+    final m = math.max(first.height, last.height) * ShapedText.overhang;
+    final top = first.index == 0 ? first.top - first.height : first.top - m;
+    final bottom = last.index == lines.length - 1
+        ? last.bottom + last.height
+        : last.bottom + m;
+    return Rect.fromLTRB(u.rect.left - m, top, u.rect.right + m, bottom);
+  }
+
+  /// Greedy colouring: a unit takes the lowest class no earlier unit whose
+  /// cell overlaps its own already holds. On one line that is optimal (an
+  /// interval graph); across lines it stays small.
+  ///
+  /// A grid as coarse as the largest cell finds the neighbours without asking
+  /// every other unit: no cell touches more than two squares each way.
+  static List<int> _classify(List<Rect> cells) {
+    final n = cells.length;
+    final classes = List<int>.filled(n, 0);
+    if (n < 2) return classes;
+    final left = Float64List(n);
+    final top = Float64List(n);
+    final right = Float64List(n);
+    final bottom = Float64List(n);
+    var x0 = double.infinity;
+    var y0 = double.infinity;
+    var x1 = double.negativeInfinity;
+    var y1 = double.negativeInfinity;
+    var stepX = 1.0;
+    var stepY = 1.0;
+    for (var i = 0; i < n; i++) {
+      final c = cells[i];
+      x0 = math.min(x0, left[i] = c.left);
+      y0 = math.min(y0, top[i] = c.top);
+      x1 = math.max(x1, right[i] = c.right);
+      y1 = math.max(y1, bottom[i] = c.bottom);
+      stepX = math.max(stepX, c.width);
+      stepY = math.max(stepY, c.height);
+    }
+    final columns = (x1 - x0) ~/ stepX + 1;
+    // Each square's units as a chain of entries, the latest first; entry 0
+    // ends a chain.
+    final first = Int32List(columns * ((y1 - y0) ~/ stepY + 1));
+    final unit = Int32List(4 * n + 1);
+    final next = Int32List(4 * n + 1);
+    var entries = 0;
+    // taken[k] == i + 1: class k is held by a neighbour of unit i.
+    var taken = Int32List(16);
+    for (var i = 0; i < n; i++) {
+      final l = left[i];
+      final t = top[i];
+      final r = right[i];
+      final b = bottom[i];
+      final fromX = (l - x0) ~/ stepX;
+      final toX = (r - x0) ~/ stepX;
+      final fromY = (t - y0) ~/ stepY;
+      final toY = (b - y0) ~/ stepY;
+      for (var y = fromY; y <= toY; y++) {
+        for (var x = fromX; x <= toX; x++) {
+          for (var e = first[y * columns + x]; e != 0; e = next[e]) {
+            final j = unit[e];
+            if (left[j] < r && right[j] > l && top[j] < b && bottom[j] > t) {
+              taken[classes[j]] = i + 1;
+            }
+          }
         }
       }
-      out.add(u.index == out.length
-          ? u
-          : UnitBox(
-              index: out.length,
-              start: u.start,
-              end: u.end,
-              rect: u.rect,
-              line: u.line,
-              direction: u.direction,
-            ));
-      i = j;
-    }
-    return out;
-  }
-
-  static List<UnitBox> _wordUnits(
-    TextPainter painter,
-    String text,
-    List<LineBand> lines,
-  ) {
-    final out = <UnitBox>[];
-    var offset = 0;
-    int? wordStart;
-    void close(int end) {
-      if (wordStart == null) return;
-      final u = _unitFor(painter, lines, out.length, wordStart!, end);
-      if (u != null) out.add(u);
-      wordStart = null;
-    }
-
-    for (final g in text.characters) {
-      final start = offset;
-      offset += g.length;
-      if (_isSpace(g)) {
-        close(start);
-      } else {
-        wordStart ??= start;
+      var k = 0;
+      while (k < taken.length && taken[k] == i + 1) {
+        k++;
+      }
+      if (k == taken.length) taken = Int32List(k * 2)..setAll(0, taken);
+      classes[i] = k;
+      for (var y = fromY; y <= toY; y++) {
+        for (var x = fromX; x <= toX; x++) {
+          final square = y * columns + x;
+          unit[++entries] = i;
+          next[entries] = first[square];
+          first[square] = entries;
+        }
       }
     }
-    close(offset);
-    return out;
-  }
-
-  static List<UnitBox> _lineUnits(
-    TextPainter painter,
-    String text,
-    List<LineBand> lines,
-  ) {
-    final out = <UnitBox>[];
-    for (final l in lines) {
-      final probe = Offset((l.left + l.right) / 2, (l.top + l.bottom) / 2);
-      final pos = painter.getPositionForOffset(probe);
-      final range = painter.getLineBoundary(pos);
-      if (!range.isValid || range.isCollapsed) continue;
-      // Trim trailing whitespace so the box hugs the ink.
-      var end = range.end;
-      while (end > range.start && _isSpace(text[end - 1])) {
-        end--;
-      }
-      if (end <= range.start) continue;
-      final u = _unitFor(painter, lines, out.length, range.start, end);
-      if (u != null) out.add(u);
-    }
-    return out;
+    return classes;
   }
 }
 
@@ -814,27 +1203,32 @@ class _Ink {
 }
 
 /// Rebuilds a span tree with its ink re-assigned, keeping every metric: the
-/// code units [on] marks keep their ink (or trade it for a [stroke]); the
+/// code units of class [cls] keep their ink (or trade it for a [stroke]); the
 /// rest turn transparent. Only paint attributes change, so the engine shapes
 /// the twin exactly as it shaped the original — same glyphs, same joins, same
 /// positions.
 class _Reink {
-  _Reink(
-    this.on, {
+  _Reink({
+    this.codeClasses,
+    this.cls = 0,
     this.stroke,
     this.strokeColor,
-    this.stripDecor = false,
+    this.plain = false,
     this.decorOnly = false,
   });
 
-  /// Per code unit, whether it keeps its ink. Null = every code unit does.
-  final List<bool>? on;
+  /// Per code unit, the class that inks it. Null = every code unit keeps its
+  /// ink.
+  final Int32List? codeClasses;
+
+  /// The class that keeps its ink.
+  final int cls;
   final double? stroke;
   final Color? strokeColor;
 
   /// Drop decorations and backgrounds from the inked code units (the decor
   /// twin draws them).
-  final bool stripDecor;
+  final bool plain;
 
   /// Keep decorations and backgrounds only; every glyph transparent.
   final bool decorOnly;
@@ -855,7 +1249,7 @@ class _Reink {
 
   TextStyle? _inked(_Ink ink) {
     final w = stroke;
-    if (w == null) return stripDecor ? _undecorated : null;
+    if (w == null) return plain ? _undecorated : null;
     final paint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = w
@@ -892,17 +1286,20 @@ class _Reink {
           ),
         ));
       } else {
-        final mask = on;
-        bool isOn(int i) => mask == null || (i < mask.length && mask[i]);
+        final inked = _inked(ink);
+        final of = codeClasses;
+        bool isOn(int i) =>
+            of == null || (start + i < of.length && of[start + i] == cls);
         var a = 0;
+        var on = isOn(0);
         for (var i = 1; i <= t.length; i++) {
-          if (i == t.length || isOn(start + i) != isOn(start + a)) {
-            children.add(TextSpan(
-              text: t.substring(a, i),
-              style: isOn(start + a) ? _inked(ink) : _clear,
-            ));
-            a = i;
-          }
+          if (i < t.length && isOn(i) == on) continue;
+          children.add(TextSpan(
+            text: t.substring(a, i),
+            style: on ? inked : _clear,
+          ));
+          a = i;
+          on = !on;
         }
       }
     }

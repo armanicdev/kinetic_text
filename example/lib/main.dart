@@ -45,7 +45,8 @@ class _ExampleState extends State<Example> {
                   // The rainbow intro: every hue on the way in, own ink at rest.
                   KineticText(
                     'Congratulations!',
-                    style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w700),
+                    style: const TextStyle(
+                        fontSize: 30, fontWeight: FontWeight.w700),
                     replayKey: _replay,
                     duration: const Duration(milliseconds: 1400),
                     effects: const [Prism()],
@@ -63,24 +64,34 @@ class _ExampleState extends State<Example> {
                   // Reads right to left on its own, and shimmers that way.
                   const KineticText(
                     'پشتڕاستکراوەتەوە',
-                    effects: [Tint(accent), Shimmer(color: Color(0xFF9FE8FF), intensity: 0.9)],
+                    effects: [
+                      Tint(accent),
+                      Shimmer(color: Color(0xFF9FE8FF), intensity: 0.9)
+                    ],
                   ),
                   gap,
                   KineticText.rich([
                     const TextRun('Pay before '),
                     TextRun('Friday', effects: [
-                      GradientInk.rainbow(seed: accent, flow: const Duration(seconds: 4)),
+                      GradientInk.rainbow(
+                          seed: accent, flow: const Duration(seconds: 4)),
                     ]),
                   ]),
                   gap,
                   const ColoredBox(
                     color: Color(0xFF0B0B14),
                     child: Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 24, vertical: 12),
                       child: KineticText(
                         'OPEN LATE',
-                        style: TextStyle(fontSize: 26, color: Color(0xFFFFE6FA)),
-                        effects: [Glow(color: Color(0xFFFF2BD6), period: Duration(seconds: 2))],
+                        style:
+                            TextStyle(fontSize: 26, color: Color(0xFFFFE6FA)),
+                        effects: [
+                          Glow(
+                              color: Color(0xFFFF2BD6),
+                              period: Duration(seconds: 2))
+                        ],
                       ),
                     ),
                   ),

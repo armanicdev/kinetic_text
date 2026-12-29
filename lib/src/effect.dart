@@ -49,19 +49,35 @@ class UnitSlice {
       case StaggerOrder.reverse:
         return n - 1 - k;
       case StaggerOrder.center:
-        return ((k - (n - 1) / 2).abs() * 2).round().clamp(0, n - 1);
+        // Twice the distance from the middle. An even count has no middle
+        // unit: its innermost pair goes first, not a beat late.
+        return (2 * k - (n - 1)).abs() - (n.isEven ? 1 : 0);
       case StaggerOrder.edges:
-        final d = ((k - (n - 1) / 2).abs() * 2).round().clamp(0, n - 1);
-        return n - 1 - d;
+        return n - 1 - (2 * k - (n - 1)).abs();
       case StaggerOrder.scatter:
         // A small linear congruential permutation — deterministic per seed,
         // full-cycle for these constants when n is coprime with the stride.
-        var stride = 7 + seed % 11;
-        while (_gcd(stride, n) != 1) {
-          stride++;
-        }
-        return (k * stride + seed) % n;
+        return (k * _strideFor(n, seed) + seed) % n;
     }
+  }
+
+  // A stagger asks for the rank of every unit of one slice in turn: the
+  // stride of the last (count, seed) is nearly always the one wanted.
+  static int _strideN = 0;
+  static int _strideSeed = 0;
+  static int _stride = 1;
+
+  static int _strideFor(int n, int seed) {
+    if (n != _strideN || seed != _strideSeed) {
+      var stride = 7 + seed % 11;
+      while (_gcd(stride, n) != 1) {
+        stride++;
+      }
+      _strideN = n;
+      _strideSeed = seed;
+      _stride = stride;
+    }
+    return _stride;
   }
 
   static int _gcd(int a, int b) => b == 0 ? a : _gcd(b, a % b);
@@ -107,6 +123,20 @@ abstract class TextEffect {
   /// skipped entirely. A gradient fill is not motion; a sparkle is.
   bool get motionOnly => true;
 
+  /// For a [continuous] effect: the next moment, in seconds on the loop's
+  /// clock, at which its picture may differ from the one it draws at [time].
+  ///
+  /// The default is [time] itself — it never stops moving. A loop that rests
+  /// between its gestures (a [Shimmer] between sweeps, a cursor between
+  /// blinks) returns the end of the rest, and the host lets go of the frame
+  /// clock until then: a label that is standing still costs nothing, however
+  /// long it stays on screen. Return [double.infinity] when nothing will ever
+  /// change again.
+  ///
+  /// It is a promise. Anything drawn differently before the moment returned is
+  /// not shown until then.
+  double nextChange(double time) => time;
+
   /// Write this frame's poses, ink passes and decor for [slice] into [frame].
   void apply(TextFrame frame, UnitSlice slice);
 }
@@ -133,11 +163,13 @@ abstract class StaggeredEffect extends TextEffect {
   @override
   void apply(TextFrame frame, UnitSlice slice) {
     final n = slice.length;
+    final units = frame.shaped.units;
+    final progress = frame.progress;
     for (var k = 0; k < n; k++) {
       final unit = slice.units[k];
-      final local = staggered(frame.progress, slice.rank(k, order), n, stagger);
+      final local = staggered(progress, slice.rank(k, order), n, stagger);
       final eased = curve.transform(local);
-      poseUnit(frame, frame.shaped.units[unit], frame.pose(unit), local, eased, k, n);
+      poseUnit(frame, units[unit], frame.pose(unit), local, eased, k, n);
     }
   }
 
@@ -286,7 +318,8 @@ abstract final class Sweep {
   /// bands at [centers] with half-width [b] — exact breakpoints of every band,
   /// plus the points where two bands cross, so linear interpolation between
   /// stops is the true profile.
-  static (List<double>, List<double>) maskStops(List<double> centers, double b) {
+  static (List<double>, List<double>) maskStops(
+      List<double> centers, double b) {
     final xs = <double>{0, 1};
     for (final p in centers) {
       for (final o in const [-1.0, -0.45, 0.0, 0.45, 1.0]) {
@@ -301,7 +334,8 @@ abstract final class Sweep {
     final stops = xs.toList()..sort();
     final weights = [
       for (final x in stops)
-        centers.fold<double>(0, (w, p) => w > weight(x, p, b) ? w : weight(x, p, b)),
+        centers.fold<double>(
+            0, (w, p) => w > weight(x, p, b) ? w : weight(x, p, b)),
     ];
     return (stops, weights);
   }

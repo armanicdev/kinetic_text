@@ -2,12 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import 'effect.dart';
 import 'frame.dart';
+import 'loop_clock.dart';
 import 'painter.dart';
+import 'shape_spec.dart';
 import 'shaped_text.dart';
 
 /// A piece of a [KineticText.rich] label: text, an optional style override,
@@ -70,6 +71,13 @@ class KineticController {
 
   /// Jump to the unrevealed start state.
   void reset() => _state?._progress.value = 0;
+
+  /// Let go of [state] — unless another widget has taken this controller over
+  /// since. A keyed replacement mounts the new label before it disposes the
+  /// old one.
+  void _detach(_KineticTextState state) {
+    if (identical(_state, state)) _state = null;
+  }
 }
 
 /// Text with motion — shaped once, animated per letter, word or line.
@@ -92,7 +100,8 @@ class KineticController {
 /// [Highlight] or [Underline]) play over [duration] once on mount (or when
 /// [replayKey] changes, or from a [KineticController]). Loops ([Shimmer],
 /// [Sparkle], [Float], a flowing [GradientInk]) run on their own clock while
-/// the widget is on screen.
+/// the widget is on screen, and let go of it whenever they rest: a label
+/// standing still between two sweeps schedules no frames.
 ///
 /// Lays out like a [Text]: it reads the ambient [DefaultTextStyle], text
 /// scale and bold-text setting, wraps to its constraints, reports intrinsic
@@ -119,6 +128,7 @@ class KineticText extends StatefulWidget {
     this.textAlign,
     this.textDirection,
     this.maxLines,
+    this.softWrap,
     this.overflow,
     this.locale,
     this.strutStyle,
@@ -145,6 +155,7 @@ class KineticText extends StatefulWidget {
     this.textAlign,
     this.textDirection,
     this.maxLines,
+    this.softWrap,
     this.overflow,
     this.locale,
     this.strutStyle,
@@ -195,6 +206,10 @@ class KineticText extends StatefulWidget {
   /// Null reads the ambient [DefaultTextStyle.maxLines].
   final int? maxLines;
 
+  /// Whether the text wraps to the width it is given. False breaks only at
+  /// its own line breaks. Null reads the ambient [DefaultTextStyle.softWrap].
+  final bool? softWrap;
+
   /// How overflowing text is handled. Null reads the ambient
   /// [DefaultTextStyle.overflow]. [TextOverflow.ellipsis] ellipsizes the last
   /// line; [TextOverflow.visible] never clips; anything else clips to the box
@@ -241,26 +256,24 @@ class KineticText extends StatefulWidget {
   /// Null speaks the plain text.
   final String? semanticsLabel;
 
-  /// Called when the one-shot run completes.
+  /// Called when the one-shot run completes. Under reduced motion a run is
+  /// over as soon as it starts, and is reported all the same — just after the
+  /// frame, never during a build.
   final VoidCallback? onEnd;
 
   /// The plain text, whichever constructor was used.
   String get plainText => text ?? runs!.map((r) => r.text).join();
 
-  /// True when any effect needs a running clock.
-  bool get _needsClock {
+  /// Every effect that runs on its own clock.
+  Iterable<TextEffect> get _loops sync* {
     for (final e in effects) {
-      if (e.continuous) return true;
+      if (e.continuous) yield e;
     }
-    final rs = runs;
-    if (rs != null) {
-      for (final r in rs) {
-        for (final e in r.effects) {
-          if (e.continuous) return true;
-        }
+    for (final r in runs ?? const <TextRun>[]) {
+      for (final e in r.effects) {
+        if (e.continuous) yield e;
       }
     }
-    return false;
   }
 
   @override
@@ -270,12 +283,18 @@ class KineticText extends StatefulWidget {
 class _KineticTextState extends State<KineticText>
     with TickerProviderStateMixin {
   late final AnimationController _progress;
-  late final Ticker _ticker;
-  final ValueNotifier<double> _clock = ValueNotifier(0);
+  late final LoopClock _clock = LoopClock(this, (time) {
+    var next = double.infinity;
+    for (final e in widget._loops) {
+      final n = e.nextChange(time);
+      if (n.isNaN || n <= time) return time;
+      if (n < next) next = n;
+    }
+    return next;
+  });
 
-  /// Where the clock was when the ticker last stopped, so a restarted loop
-  /// continues from the same phase instead of jumping back to zero.
-  double _clockBase = 0;
+  /// What the last frame painted was made of.
+  final _FrameReads _reads = _FrameReads();
   Timer? _delayTimer;
   bool _reduced = false;
   bool _autoplayed = false;
@@ -283,40 +302,48 @@ class _KineticTextState extends State<KineticText>
   @override
   void initState() {
     super.initState();
-    _progress = AnimationController(vsync: this, duration: widget.duration)
-      ..addStatusListener(_onStatus);
-    _ticker = createTicker((elapsed) {
-      _clock.value = _clockBase + elapsed.inMicroseconds / 1e6;
-    });
+    _progress = AnimationController(
+      vsync: this,
+      duration: widget.duration,
+      // Nothing to play is not a run that has ended: no onEnd.
+      value: widget.autoplay && widget.progress == null ? 0 : 1,
+    )
+      ..addStatusListener(_onStatus)
+      ..addListener(_onProgress);
     widget.controller?._state = this;
-    if (!widget.autoplay || widget.progress != null) _progress.value = 1;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _reduced = widget.reduceMotion ??
-        MediaQuery.maybeDisableAnimationsOf(context) ??
-        false;
-    if (_reduced) {
-      _cancelDelay();
-      _progress.value = 1;
-    }
+    _readMotionSetting();
     _scheduleAutoplay();
     _syncClock();
+  }
+
+  void _readMotionSetting() {
+    final reduced = widget.reduceMotion ??
+        MediaQuery.maybeDisableAnimationsOf(context) ??
+        false;
+    if (reduced == _reduced) return;
+    _reduced = reduced;
+    if (!reduced) return;
+    // Whatever was playing, or about to, is over.
+    final interrupted = _progress.isAnimating || _delayTimer != null;
+    _cancelDelay();
+    _settle(1, ended: interrupted);
   }
 
   void _scheduleAutoplay() {
     if (_autoplayed || !widget.autoplay || widget.progress != null) return;
     _autoplayed = true;
-    if (_reduced) return;
-    if (widget.delay == Duration.zero) {
+    if (_reduced || widget.delay == Duration.zero) {
       _play(from: 0);
     } else {
       _progress.value = 0;
       _delayTimer = Timer(widget.delay, () {
         _delayTimer = null;
-        if (mounted && !_reduced) _play(from: 0);
+        if (mounted) _play(from: 0);
       });
     }
   }
@@ -330,60 +357,82 @@ class _KineticTextState extends State<KineticText>
   void didUpdateWidget(KineticText old) {
     super.didUpdateWidget(old);
     if (old.controller != widget.controller) {
-      old.controller?._state = null;
+      old.controller?._detach(this);
       widget.controller?._state = this;
     }
     _progress.duration = widget.duration;
+    _readMotionSetting();
     if (widget.replayKey != old.replayKey && widget.progress == null) {
       _cancelDelay();
-      if (_reduced) {
-        _progress.value = 1;
-      } else {
-        _play(from: 0);
-      }
+      _play(from: 0);
+    }
+    if (!listEquals(old.effects, widget.effects) ||
+        !listEquals(old.runs, widget.runs)) {
+      _clock.refresh();
     }
     _syncClock();
   }
 
   TickerFuture _play({double? from}) {
     if (_reduced) {
-      _progress.value = 1;
-      return TickerFuture.complete();
+      return _settle(1, ended: from != null || _progress.value < 1);
     }
     return _progress.forward(from: from);
   }
 
   TickerFuture _reverse() {
-    if (_reduced) {
-      _progress.value = 0;
-      return TickerFuture.complete();
-    }
+    if (_reduced) return _settle(0, ended: false);
     return _progress.reverse();
   }
 
+  /// Under reduced motion: be at [value], now. A run that [ended] this way is
+  /// reported like any other, a moment later — this may be a build, and the
+  /// callback may well rebuild something.
+  TickerFuture _settle(double value, {required bool ended}) {
+    _settling = true;
+    _progress.value = value;
+    _settling = false;
+    if (ended) {
+      scheduleMicrotask(() {
+        if (mounted) widget.onEnd?.call();
+      });
+    }
+    return TickerFuture.complete();
+  }
+
+  bool _settling = false;
+
   void _onStatus(AnimationStatus s) {
-    if (s == AnimationStatus.completed) widget.onEnd?.call();
+    if (s == AnimationStatus.completed && !_settling) widget.onEnd?.call();
+  }
+
+  /// A run nothing on screen reads (a tint, a still gradient) and nobody waits
+  /// for is cut short: it would only keep the display awake.
+  void _onProgress() {
+    if (_progress.isAnimating &&
+        _reads.progress == false &&
+        widget.onEnd == null &&
+        widget.controller == null) {
+      _progress.value = 1;
+    }
   }
 
   /// Run the clock only while some effect needs it — a loop, or a cursor
   /// still blinking — and never under reduced motion.
   void _syncClock() {
-    final needed = !_reduced && widget._needsClock;
-    if (needed && !_ticker.isActive) {
-      _ticker.start();
-    } else if (!needed && _ticker.isActive) {
-      _ticker.stop();
-      _clockBase = _clock.value;
+    if (!_reduced && widget._loops.isNotEmpty) {
+      _clock.start();
+    } else {
+      _clock.stop();
     }
   }
 
   @override
   void dispose() {
     _cancelDelay();
-    widget.controller?._state = null;
-    _ticker.dispose();
-    _progress.dispose();
+    widget.controller?._detach(this);
     _clock.dispose();
+    _progress.dispose();
     super.dispose();
   }
 
@@ -394,11 +443,13 @@ class _KineticTextState extends State<KineticText>
     if (MediaQuery.boldTextOf(context)) {
       style = style.merge(const TextStyle(fontWeight: FontWeight.bold));
     }
+    final text = widget.plainText;
     final direction = widget.textDirection ??
-        ShapedText.directionOf(widget.plainText) ??
+        ShapedText.directionOf(text) ??
         Directionality.maybeOf(context) ??
         TextDirection.ltr;
-    final scaler = MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
+    final scaler =
+        MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
     final align = widget.textAlign ?? defaults.textAlign ?? TextAlign.start;
     final maxLines = widget.maxLines ?? defaults.maxLines;
     final overflow = widget.overflow ?? defaults.overflow;
@@ -429,9 +480,9 @@ class _KineticTextState extends State<KineticText>
     }
 
     return _KineticRenderWidget(
-      spec: _ShapeSpec(
+      spec: ShapeSpec(
         span: span,
-        text: widget.plainText,
+        text: text,
         runRanges: ranges,
         direction: direction,
         scaler: scaler,
@@ -443,129 +494,47 @@ class _KineticTextState extends State<KineticText>
         heightBehavior: heightBehavior,
         unit: widget.unit,
       ),
+      softWrap: widget.softWrap ?? defaults.softWrap,
       effects: widget.effects,
       runEffects: runEffects,
       progress: widget.progress ?? _progress,
       clock: _clock,
+      reads: _reads,
       reduced: _reduced,
       clipOverflow: overflow != TextOverflow.visible,
-      label: widget.semanticsLabel ?? widget.plainText,
+      label: widget.semanticsLabel ?? text,
     );
   }
 }
 
-/// Everything a re-shape depends on — and nothing an effect changes, so a new
-/// effect list never re-lays the paragraph out.
-@immutable
-class _ShapeSpec {
-  const _ShapeSpec({
-    required this.span,
-    required this.text,
-    required this.runRanges,
-    required this.direction,
-    required this.scaler,
-    required this.align,
-    required this.maxLines,
-    required this.ellipsis,
-    required this.strut,
-    required this.locale,
-    required this.heightBehavior,
-    required this.unit,
-  });
-
-  final InlineSpan span;
-  final String text;
-  final List<(int, int)> runRanges;
-  final TextDirection direction;
-  final TextScaler scaler;
-  final TextAlign align;
-  final int? maxLines;
-  final String? ellipsis;
-  final StrutStyle? strut;
-  final Locale? locale;
-  final TextHeightBehavior? heightBehavior;
-  final TextUnit unit;
-
-  TextPainter painter() => TextPainter(
-        text: span,
-        textDirection: direction,
-        textScaler: scaler,
-        textAlign: align,
-        maxLines: maxLines,
-        ellipsis: ellipsis,
-        strutStyle: strut,
-        locale: locale,
-        textHeightBehavior: heightBehavior,
-      );
-
-  ShapedText shape({required double minWidth, required double maxWidth}) =>
-      ShapedText.shape(
-        span: span,
-        text: text,
-        direction: direction,
-        unit: unit,
-        scaler: scaler,
-        align: align,
-        maxLines: maxLines,
-        ellipsis: ellipsis,
-        minWidth: minWidth,
-        maxWidth: maxWidth,
-        strut: strut,
-        locale: locale,
-        textHeightBehavior: heightBehavior,
-        runRanges: runRanges,
-      );
-
-  @override
-  bool operator ==(Object other) =>
-      other is _ShapeSpec &&
-      other.span == span &&
-      other.text == text &&
-      listEquals(other.runRanges, runRanges) &&
-      other.direction == direction &&
-      other.scaler == scaler &&
-      other.align == align &&
-      other.maxLines == maxLines &&
-      other.ellipsis == ellipsis &&
-      other.strut == strut &&
-      other.locale == locale &&
-      other.heightBehavior == heightBehavior &&
-      other.unit == unit;
-
-  @override
-  int get hashCode => Object.hash(
-        span,
-        text,
-        Object.hashAll(runRanges),
-        direction,
-        scaler,
-        align,
-        maxLines,
-        ellipsis,
-        strut,
-        locale,
-        heightBehavior,
-        unit,
-      );
+/// What the render object tells its state about the last frame it painted.
+class _FrameReads {
+  /// Whether the frame depended on the one-shot progress; null before there
+  /// was one, and after the effects changed.
+  bool? progress;
 }
 
 class _KineticRenderWidget extends LeafRenderObjectWidget {
   const _KineticRenderWidget({
     required this.spec,
+    required this.softWrap,
     required this.effects,
     required this.runEffects,
     required this.progress,
     required this.clock,
+    required this.reads,
     required this.reduced,
     required this.clipOverflow,
     required this.label,
   });
 
-  final _ShapeSpec spec;
+  final ShapeSpec spec;
+  final bool softWrap;
   final List<TextEffect> effects;
   final List<List<TextEffect>> runEffects;
   final Animation<double> progress;
   final ValueListenable<double> clock;
+  final _FrameReads reads;
   final bool reduced;
   final bool clipOverflow;
   final String label;
@@ -573,19 +542,23 @@ class _KineticRenderWidget extends LeafRenderObjectWidget {
   @override
   RenderObject createRenderObject(BuildContext context) => _RenderKineticText(
         spec,
+        softWrap,
         effects,
         runEffects,
         progress,
         clock,
+        reads,
         reduced,
         clipOverflow,
         label,
       );
 
   @override
-  void updateRenderObject(BuildContext context, _RenderKineticText renderObject) {
+  void updateRenderObject(
+      BuildContext context, _RenderKineticText renderObject) {
     renderObject
       ..spec = spec
+      ..softWrap = softWrap
       ..effects = effects
       ..runEffects = runEffects
       ..progress = progress
@@ -597,43 +570,69 @@ class _KineticRenderWidget extends LeafRenderObjectWidget {
 }
 
 /// The render object: owns the [ShapedText], re-shapes only when a shaping
-/// input or the layout width changes, reports intrinsics and a baseline like
-/// a paragraph, repaints on the progress and clock, and is its own repaint
-/// boundary so a moving letter never re-records the surface around it.
-class _RenderKineticText extends RenderBox {
+/// input changes or a new width sets the lines differently, reports intrinsics
+/// and a baseline like a paragraph, repaints on the progress and clock, and is
+/// its own repaint boundary so a moving letter never re-records the surface
+/// around it.
+class _RenderKineticText extends RenderBox
+    with RelayoutWhenSystemFontsChangeMixin {
   // Positional so the private fields can be initializing formals.
   _RenderKineticText(
     this._spec,
+    this._softWrap,
     this._effects,
     this._runEffects,
     this._progress,
     this._clock,
+    this._reads,
     this._reduced,
     this._clipOverflow,
     this._label,
   );
 
+  final _FrameReads _reads;
+
   ShapedText? _shaped;
   double _shapedMinWidth = double.nan;
   double _shapedMaxWidth = double.nan;
-  List<(TextEffect, UnitSlice)> _bound = const [];
+
+  /// For intrinsics and dry layout: no unit boxes, laid out over and over.
+  TextPainter? _measurer;
+
+  /// Each effect with its slice; null until the next paint needs it.
+  List<(TextEffect, UnitSlice)>? _bound;
   List<UnitPose> _poses = const [];
 
-  _ShapeSpec _spec;
-  set spec(_ShapeSpec value) {
-    if (value == _spec) return;
+  ShapeSpec _spec;
+  set spec(ShapeSpec value) {
+    final change = value.compareTo(_spec);
+    if (change == RenderComparison.identical) return;
+    final direction = _spec.direction;
     _spec = value;
-    _shapedMaxWidth = double.nan; // forces a re-shape at the next layout
+    if (change == RenderComparison.layout) {
+      _dropShape();
+      markNeedsLayout();
+      if (value.direction != direction) markNeedsSemanticsUpdate();
+      return;
+    }
+    // A new colour: the letters stay where they are.
+    _measurer?.text = value.span;
+    _shaped?.reink(value.span);
+    markNeedsPaint();
+  }
+
+  bool _softWrap;
+  set softWrap(bool value) {
+    if (value == _softWrap) return;
+    _softWrap = value;
     markNeedsLayout();
-    markNeedsSemanticsUpdate();
   }
 
   List<TextEffect> _effects;
   set effects(List<TextEffect> value) {
     if (listEquals(value, _effects)) return;
     _effects = value;
-    _rebind();
-    markNeedsPaint();
+    _unbind();
   }
 
   List<List<TextEffect>> _runEffects;
@@ -644,16 +643,21 @@ class _RenderKineticText extends RenderBox {
     }
     if (same) return;
     _runEffects = value;
-    _rebind();
+    _unbind();
+  }
+
+  void _unbind() {
+    _bound = null;
+    _reads.progress = null;
     markNeedsPaint();
   }
 
   Animation<double> _progress;
   set progress(Animation<double> value) {
     if (identical(value, _progress)) return;
-    if (attached) _progress.removeListener(markNeedsPaint);
+    if (attached) _progress.removeListener(_onProgress);
     _progress = value;
-    if (attached) _progress.addListener(markNeedsPaint);
+    if (attached) _progress.addListener(_onProgress);
     markNeedsPaint();
   }
 
@@ -670,7 +674,7 @@ class _RenderKineticText extends RenderBox {
   set reduced(bool value) {
     if (value == _reduced) return;
     _reduced = value;
-    markNeedsPaint();
+    _unbind();
   }
 
   bool _clipOverflow;
@@ -687,24 +691,42 @@ class _RenderKineticText extends RenderBox {
     markNeedsSemanticsUpdate();
   }
 
+  /// The run moved on. A frame that never read it would come out the same.
+  void _onProgress() {
+    if (_reads.progress != false) markNeedsPaint();
+  }
+
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
-    _progress.addListener(markNeedsPaint);
+    _progress.addListener(_onProgress);
     _clock.addListener(markNeedsPaint);
   }
 
   @override
   void detach() {
-    _progress.removeListener(markNeedsPaint);
+    _progress.removeListener(_onProgress);
     _clock.removeListener(markNeedsPaint);
     super.detach();
   }
 
   @override
-  void dispose() {
+  void systemFontsDidChange() {
+    super.systemFontsDidChange();
+    _dropShape(); // measured in the font that stood in for the one just loaded
+  }
+
+  void _dropShape() {
     _shaped?.dispose();
     _shaped = null;
+    _bound = null;
+    _measurer?.dispose();
+    _measurer = null;
+  }
+
+  @override
+  void dispose() {
+    _dropShape();
     super.dispose();
   }
 
@@ -712,79 +734,85 @@ class _RenderKineticText extends RenderBox {
   bool get isRepaintBoundary => true;
 
   @override
-  bool get alwaysNeedsCompositing => false;
-
-  @override
   bool hitTestSelf(Offset position) => true;
 
-  void _rebind() {
-    final shaped = _shaped;
-    if (shaped == null) return;
-    final all = UnitSlice([for (final u in shaped.units) u.index]);
-    _bound = [
-      for (final e in _effects) (e, all),
-      for (var i = 0; i < _runEffects.length && i < shaped.runRanges.length; i++)
-        for (final e in _runEffects[i]) (e, UnitSlice(shaped.unitsOfRun(i))),
+  /// The effects that act on this frame, each with its slice. A text nothing
+  /// acts on is never measured letter by letter.
+  List<(TextEffect, UnitSlice)> _bind(ShapedText shaped) {
+    bool acts(TextEffect e) => !_reduced || !e.motionOnly;
+    final whole = [
+      for (final e in _effects)
+        if (acts(e)) e
     ];
-    if (_poses.length != shaped.units.length) {
-      _poses = List.generate(shaped.units.length, (_) => UnitPose());
-    }
+    final scoped = [
+      for (var i = 0;
+          i < _runEffects.length && i < shaped.runRanges.length;
+          i++)
+        for (final e in _runEffects[i])
+          if (acts(e)) (e, i),
+    ];
+    if (whole.isEmpty && scoped.isEmpty) return const [];
+    final n = shaped.units.length;
+    if (_poses.length != n) _poses = List.generate(n, (_) => UnitPose());
+    final all = UnitSlice(List.generate(n, (i) => i, growable: false));
+    final slices = <int, UnitSlice>{};
+    return [
+      for (final e in whole) (e, all),
+      for (final (e, run) in scoped)
+        (e, slices[run] ??= UnitSlice(shaped.unitsOfRun(run))),
+    ];
   }
+
+  /// The width lines wrap at, for a box [maxWidth] wide.
+  double _wrapAt(double maxWidth) =>
+      _softWrap || _spec.ellipsis != null ? maxWidth : double.infinity;
 
   void _shape(double minWidth, double maxWidth) {
-    if (_shaped != null &&
-        _shapedMinWidth == minWidth &&
-        _shapedMaxWidth == maxWidth) {
-      return;
+    final shaped = _shaped;
+    if (shaped != null) {
+      if (_shapedMinWidth == minWidth && _shapedMaxWidth == maxWidth) return;
+      if (!shaped.refit(minWidth: minWidth, maxWidth: maxWidth)) {
+        shaped.dispose();
+        _shaped = null;
+      }
     }
-    _shaped?.dispose();
-    _shaped = _spec.shape(minWidth: minWidth, maxWidth: maxWidth);
+    if (_shaped == null) {
+      _shaped = _spec.shape(minWidth: minWidth, maxWidth: maxWidth);
+      _bound = null;
+    }
     _shapedMinWidth = minWidth;
     _shapedMaxWidth = maxWidth;
-    _rebind();
   }
 
-  /// A throwaway layout for intrinsics and dry layout — no unit boxes, no
-  /// state, disposed before returning.
-  T _measure<T>(double minWidth, double maxWidth, T Function(TextPainter) f) {
-    final painter = _spec.painter()..layout(minWidth: minWidth, maxWidth: maxWidth);
-    try {
-      return f(painter);
-    } finally {
-      painter.dispose();
-    }
-  }
+  TextPainter _measure(double minWidth, double maxWidth) =>
+      (_measurer ??= _spec.painter())
+        ..layout(minWidth: minWidth, maxWidth: _wrapAt(maxWidth));
 
   @override
   double computeMinIntrinsicWidth(double height) =>
-      _measure(0, double.infinity, (p) => p.minIntrinsicWidth);
+      _measure(0, double.infinity).minIntrinsicWidth;
 
   @override
   double computeMaxIntrinsicWidth(double height) =>
-      _measure(0, double.infinity, (p) => p.maxIntrinsicWidth);
+      _measure(0, double.infinity).maxIntrinsicWidth;
 
   @override
   double computeMinIntrinsicHeight(double width) =>
-      _measure(width, width, (p) => p.height);
+      _measure(width, width).height;
 
   @override
   double computeMaxIntrinsicHeight(double width) =>
-      _measure(width, width, (p) => p.height);
+      _measure(width, width).height;
 
   @override
-  Size computeDryLayout(BoxConstraints constraints) => _measure(
-        constraints.minWidth,
-        constraints.maxWidth,
-        (p) => constraints.constrain(p.size),
-      );
+  Size computeDryLayout(BoxConstraints constraints) => constraints
+      .constrain(_measure(constraints.minWidth, constraints.maxWidth).size);
 
   @override
-  double? computeDryBaseline(BoxConstraints constraints, TextBaseline baseline) =>
-      _measure(
-        constraints.minWidth,
-        constraints.maxWidth,
-        (p) => p.computeDistanceToActualBaseline(baseline),
-      );
+  double? computeDryBaseline(
+          BoxConstraints constraints, TextBaseline baseline) =>
+      _measure(constraints.minWidth, constraints.maxWidth)
+          .computeDistanceToActualBaseline(baseline);
 
   @override
   double? computeDistanceToActualBaseline(TextBaseline baseline) =>
@@ -792,43 +820,37 @@ class _RenderKineticText extends RenderBox {
 
   @override
   void performLayout() {
-    _shape(constraints.minWidth, constraints.maxWidth);
+    _shape(constraints.minWidth, _wrapAt(constraints.maxWidth));
     size = constraints.constrain(_shaped!.size);
-  }
-
-  bool get _overflows {
-    final s = _shaped!.size;
-    return s.width > size.width || s.height > size.height;
   }
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (_clipOverflow && _overflows) {
-      context.pushClipRect(
-        needsCompositing,
-        offset,
-        Offset.zero & size,
-        _paintText,
-      );
-    } else {
-      _paintText(context, offset);
-    }
-  }
-
-  void _paintText(PaintingContext context, Offset offset) {
-    final frame = composeFrame(
-      shaped: _shaped!,
-      effects: _bound,
-      progress: _progress.value,
-      time: _clock.value,
-      reduced: _reduced,
-      poses: _poses,
-    );
+    final shaped = _shaped!;
     final canvas = context.canvas;
-    canvas.save();
-    canvas.translate(offset.dx, offset.dy);
-    paintFrame(canvas, frame);
-    canvas.restore();
+    final clip = _clipOverflow &&
+        (shaped.width > size.width || shaped.height > size.height);
+    if (clip) {
+      canvas.save();
+      canvas.clipRect(offset & size, doAntiAlias: false);
+    }
+    final effects = _bound ??= _bind(shaped);
+    if (effects.isEmpty) {
+      shaped.painter.paint(canvas, offset);
+      _reads.progress = false;
+    } else {
+      final frame = composeFrame(
+        shaped: shaped,
+        effects: effects,
+        progress: _progress.value,
+        time: _clock.value,
+        reduced: _reduced,
+        poses: _poses,
+      );
+      paintFrame(canvas, frame, origin: offset);
+      _reads.progress = frame.readsProgress;
+    }
+    if (clip) canvas.restore();
   }
 
   @override
