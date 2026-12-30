@@ -1084,7 +1084,7 @@ class _Measure {
   /// letter — but the two of an `fi` give up only one between them, and so do
   /// the three of an `ffi`: letters that make up one pixel are one glyph.
   void _bySpacing(List<(int, int)> rows, Map<int, int> ends) {
-    final closer = shaped._lay(_spacedOut(painter.text!), free: true);
+    final closer = shaped._lay(_spacedOut(_loose), free: true);
     rows.retainWhere((row) {
       final (from, to) = row;
       var width = 0.0;
@@ -1098,8 +1098,7 @@ class _Measure {
       return (width.abs() - (to - from + 1)).abs() > 0.05;
     });
     if (rows.isNotEmpty) {
-      final change =
-          _Change(units, shaped._lay(painter.text!, free: true), closer);
+      final change = _Change(units, shaped._lay(_loose, free: true), closer);
       for (final (from, to) in rows) {
         for (var i = from; i < to; i++) {
           var last = i;
@@ -1108,7 +1107,7 @@ class _Measure {
             sum += change.of(++k);
             if ((sum - 1).abs() < 0.01) last = k;
           }
-          while (last < to && _gap(units[last], units[last + 1]) < -0.01) {
+          while (last < to && change.gap(last, last + 1) < -0.01) {
             last++;
           }
           if (last > i) ends[i] = last;
@@ -1128,7 +1127,7 @@ class _Measure {
   /// no glyph but its own; mostly that is every letter, and the end of it.
   void _byTurningOff(List<(int, int)> rows, Map<int, int> ends) {
     final apart = shaped._lay(
-      _without(_ligatures, painter.text!, const [(0, _everything)]),
+      _without(_ligatures, _loose, const [(0, _everything)]),
       free: true,
     );
     rows.retainWhere((row) {
@@ -1144,15 +1143,16 @@ class _Measure {
     if (rows.isNotEmpty) {
       // A font may also set letters otherwise beside one another, each its own
       // glyph, for the same reason: their widths are no parts of a whole.
-      final change =
-          _Change(units, shaped._lay(painter.text!, free: true), apart);
+      final change = _Change(units, shaped._lay(_loose, free: true), apart);
       final alone = _widthsAlone(rows);
       for (final (from, to) in rows) {
         var first = from;
         for (var i = from; i <= to + 1; i++) {
           final changes = i <= to && change.of(i) > 0.01;
-          if (changes && i > first && _partsOfOne(i - 1, i, alone)) continue;
-          if (i - first == 2 && !_alike(first, i - 1, alone, apart)) {
+          if (changes && i > first && _partsOfOne(change, i - 1, i, alone)) {
+            continue;
+          }
+          if (i - first == 2 && !_alike(apart, first, i - 1, alone)) {
             ends[first] = i - 1; // apart, they are no longer parts of a whole
           } else if (i - first > 1) {
             left.add((first, i - 1));
@@ -1232,36 +1232,59 @@ class _Measure {
 
   static const int _everything = 1 << 30;
 
-  /// Whether the widths of units [i] and [j], side by side, may be parts of one
-  /// glyph's. Engines divide it by the letters' length in UTF-8, or by how wide
-  /// each is [alone] (Flutter 3.52); where one carries a mark, or an ellipsis
-  /// follows, the parts may overlap.
-  bool _partsOfOne(int i, int j, Map<int, double> alone) {
-    final a = units[i];
-    final b = units[j];
-    final gap = _gap(a, b);
-    if (gap.abs() > 0.01) return gap < 0;
-    final even = a.width / _utf8Length(a.start, a.end) -
-        b.width / _utf8Length(b.start, b.end);
-    if (even.abs() < 0.005) return true;
-    return (a.width / alone[i]! - b.width / alone[j]!).abs() < 0.001;
+  /// The text, to be set free of lines. A very long one is broken here and
+  /// there all the same, at a space: thousands of letters along a single line,
+  /// the engine's numbers are too coarse to tell a hundredth of a pixel.
+  late final InlineSpan _loose =
+      text.length > _long ? _broken(painter.text!) : painter.text!;
+  static const int _long = 1000;
+
+  static InlineSpan _broken(InlineSpan span) {
+    var offset = 0;
+    var due = _long;
+    InlineSpan walk(InlineSpan s) {
+      if (s is! TextSpan) {
+        offset += 1;
+        return s;
+      }
+      var t = s.text ?? '';
+      while (due - offset < t.length) {
+        final at = t.indexOf(' ', math.max(0, due - offset));
+        if (at < 0) break;
+        t = t.replaceRange(at, at + 1, '\n');
+        due = offset + at + _long;
+      }
+      offset += t.length;
+      return TextSpan(
+        text: t,
+        style: s.style,
+        locale: s.locale,
+        children: [
+          for (final c in s.children ?? const <InlineSpan>[]) walk(c),
+        ],
+      );
+    }
+
+    return walk(span);
   }
 
-  /// Whether units [i] and [j] are as much parts of a whole in [apart], where
-  /// they are none: then it is a coincidence that they are in the text.
-  bool _alike(int i, int j, Map<int, double> alone, TextPainter apart) {
-    final a = _widthOf(units[i], apart);
-    final b = _widthOf(units[j], apart);
+  /// Whether units [i] and [j], side by side, may be parts of one glyph. Letters
+  /// of their own never overlap; its parts may, where one carries a mark.
+  bool _partsOfOne(_Change change, int i, int j, Map<int, double> alone) {
+    final gap = change.gap(i, j);
+    return gap.abs() > 0.01 ? gap < 0 : _alike(change.before, i, j, alone);
+  }
+
+  /// Whether the widths units [i] and [j] have in [painter] are such as one
+  /// glyph's is divided into. Engines go by the letters' length in UTF-8, or by
+  /// how wide each is [alone] (from Flutter 3.52).
+  bool _alike(TextPainter painter, int i, int j, Map<int, double> alone) {
+    final a = _widthOf(units[i], painter);
+    final b = _widthOf(units[j], painter);
     final even = a / _utf8Length(units[i].start, units[i].end) -
         b / _utf8Length(units[j].start, units[j].end);
     return even.abs() < 0.005 || (a / alone[i]! - b / alone[j]!).abs() < 0.001;
   }
-
-  /// The room between two letters side by side. Letters of their own never
-  /// overlap.
-  static double _gap(UnitBox a, UnitBox b) => a.direction == TextDirection.ltr
-      ? b.rect.left - a.rect.right
-      : a.rect.left - b.rect.right;
 
   int _utf8Length(int start, int end) {
     var n = 0;
@@ -1477,9 +1500,9 @@ class _Measure {
   }
 }
 
-/// By how much the letters of a text change their width between two ways of
-/// setting it, both of them free of lines: in the text itself an ellipsis may
-/// be counted into a letter, or the end of a line come after it.
+/// What becomes of the letters of a text between two ways of setting it, both
+/// of them free of lines: in the text itself an ellipsis may be counted into a
+/// letter, or the end of a line come after it.
 class _Change {
   _Change(this.units, this.before, this.after);
 
@@ -1487,11 +1510,30 @@ class _Change {
   final TextPainter before;
   final TextPainter after;
 
-  /// For unit [i], its text standing [shift] code units further on.
+  /// By how much the width of unit [i] changes, its text standing [shift] code
+  /// units further on.
   double of(int i, [int shift = 0]) =>
       (_Measure._widthOf(units[i], after, shift) -
               _Measure._widthOf(units[i], before, shift))
           .abs();
+
+  /// The room there is [before] between units [i] and [j], side by side.
+  double gap(int i, int j) {
+    final (left: a, right: b) = _reach(units[i]);
+    final (left: c, right: d) = _reach(units[j]);
+    return units[i].direction == TextDirection.ltr ? c - b : a - d;
+  }
+
+  ({double left, double right}) _reach(UnitBox u) {
+    var left = double.infinity;
+    var right = double.negativeInfinity;
+    for (final b in before.getBoxesForSelection(
+        TextSelection(baseOffset: u.start, extentOffset: u.end))) {
+      left = math.min(left, b.left);
+      right = math.max(right, b.right);
+    }
+    return (left: left, right: right);
+  }
 }
 
 /// The words of a text that some rows of its letters are part of, set apart
