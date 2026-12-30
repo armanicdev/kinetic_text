@@ -53,9 +53,9 @@ enum RollDirection {
 /// slots set off one after another from the [anchor] edge ([stagger]), a
 /// carry rippling up the figure. Glyphs foreshorten and dim as they curve
 /// over the drum and are gone past its window — no clip, no ghost. The
-/// field's width eases as characters come and go; a new digit rolls in on
-/// its own wheel as it fades in, other new characters fade in, and leaving
-/// ones fade out.
+/// field's width eases as characters come and go, and a slot's as its own
+/// changes; a new digit rolls in on its own wheel as it fades in, other new
+/// characters fade in, and leaving ones fade out.
 ///
 /// Characters are laid out one per slot, so this is for figures and Latin
 /// labels. Western (0–9), Arabic-Indic (٠–٩) and Persian (۰–۹) digits each
@@ -152,6 +152,9 @@ class _Slot {
   double delay = 0;
   double alpha = 1;
   double alphaTo = 1;
+
+  /// How wide the slot is, on its way to the width of what it shows next.
+  double width = 0;
 
   bool get isDigit => zero != null;
 
@@ -324,6 +327,9 @@ class _TickerTextState extends State<TickerText>
       _model.widthTo = _model.measure(
           _model.slots.values.where((s) => s.alphaTo > 0).map((s) => s.target));
       _model.width = _model.widthTo;
+      for (final s in _model.slots.values) {
+        s.width = _model.slotWidth(s.target);
+      }
     }
     _model.repaint.tick();
   }
@@ -378,7 +384,7 @@ class _TickerTextState extends State<TickerText>
         // Digit ↔ non-digit, or another script's digits: a fresh slot, and
         // the old one fades out where it stood.
         if (animate) _model.leaving.add((q, slot..alphaTo = 0));
-        slots[q] = _enter(ch, d, up: up, animate: animate);
+        slots[q] = _enter(ch, d, up: up, animate: animate)..width = slot.width;
       }
     }
     _model.widthTo = _model.measure(target.values);
@@ -409,13 +415,14 @@ class _TickerTextState extends State<TickerText>
   /// A new slot for [ch]. A new digit arrives one step back on its wheel
   /// and rolls in the way the figure turns as it fades in; anything else
   /// fades in where it stands.
-  static _Slot _enter(
+  _Slot _enter(
     String ch,
     (int, int)? d, {
     required bool up,
     required bool animate,
   }) {
     final s = d != null ? _Slot.digit(d.$1, d.$2) : _Slot.glyph(ch);
+    s.width = _model.slotWidth(ch);
     if (!animate) return s;
     s.alpha = 0;
     if (s.isDigit) s.wheel = s.wheelTo + (up ? -1 : 1);
@@ -469,14 +476,20 @@ class _TickerTextState extends State<TickerText>
       return true;
     }
 
+    double ease(double width, double to) {
+      if ((to - width).abs() < 0.05) return to;
+      moving = true;
+      return width + (to - width) * fade;
+    }
+
     _model.slots.removeWhere((_, s) => !advance(s));
     _model.leaving.removeWhere((e) => !advance(e.$2));
-    if ((_model.widthTo - _model.width).abs() < 0.05) {
-      _model.width = _model.widthTo;
-    } else {
-      _model.width += (_model.widthTo - _model.width) * fade;
-      moving = true;
+    // The slots at the pace of the whole: every one of them stays where it is
+    // when the text changes, and glides from there.
+    for (final s in _model.slots.values) {
+      s.width = ease(s.width, _model.slotWidth(s.target));
     }
+    _model.width = ease(_model.width, _model.widthTo);
     _model.repaint.tick();
     if (!moving) {
       _ticker.stop();
@@ -491,7 +504,8 @@ class _TickerTextState extends State<TickerText>
       s
         ..rest()
         ..delay = 0
-        ..alpha = 1;
+        ..alpha = 1
+        ..width = _model.slotWidth(s.target);
     }
     _model.width = _model.widthTo;
     if (_ticker.isActive) _ticker.stop();
@@ -766,9 +780,9 @@ class _RenderTickerText extends RenderBox {
     void draw(_Slot s) {
       final alpha = s.alpha.clamp(0.0, 1.0);
       if (alpha <= 0.01) return;
-      final w = m.slotWidth(s.target);
-      final x = m.anchor == TickerAnchor.right ? m.width - from - w : from;
-      _drawDrum(canvas, s, offset.dx + x, offset.dy, w, alpha);
+      final x =
+          m.anchor == TickerAnchor.right ? m.width - from - s.width : from;
+      _drawDrum(canvas, s, offset.dx + x, offset.dy, s.width, alpha);
     }
 
     for (final q in keys) {
@@ -778,7 +792,7 @@ class _RenderTickerText extends RenderBox {
       final s = m.slots[q];
       if (s == null) continue;
       draw(s);
-      from += m.slotWidth(s.target);
+      from += s.width;
     }
   }
 

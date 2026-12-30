@@ -499,7 +499,7 @@ class TextMorph extends StatefulWidget {
   /// Whether the units the two texts share at their start and end stay put.
   /// False exchanges every unit, so the whole text leaves and the new one
   /// arrives, even where a letter or a word is the same in both: "Erbil" to
-  /// "Basra" moves the `r` too.
+  /// "Basra" moves the `r` too. So does a [style] of another size or weight.
   final bool keepShared;
 
   /// Length of one exchange.
@@ -685,6 +685,14 @@ class _TextMorphState extends State<TextMorph>
     super.dispose();
   }
 
+  /// Whether a letter is the same shape in [a] as in [b].
+  static bool _sameShapes(TextStyle a, TextStyle b) =>
+      a.fontSize == b.fontSize &&
+      a.fontWeight == b.fontWeight &&
+      a.fontStyle == b.fontStyle &&
+      a.fontFamily == b.fontFamily &&
+      listEquals(a.fontVariations, b.fontVariations);
+
   /// Where a text reading [dir] sits in the box.
   Alignment _alignFor(TextDirection dir, TextAlign? ambient) {
     final explicit = widget.alignment;
@@ -767,12 +775,18 @@ class _TextMorphState extends State<TextMorph>
       );
     }
 
-    var stale = _shown.sync(specOf(_to, widget.style, _toSpan));
+    final toSpec = specOf(_to, widget.style, _toSpan);
+    var stale = _shown.sync(toSpec);
     final to = _shown.text!;
+    var keepShared = widget.keepShared;
     final ShapedText from;
     if (_c.value < 1) {
-      stale |= _leaving.sync(specOf(_from, _fromStyle, _fromSpan));
+      final fromSpec = specOf(_from, _fromStyle, _fromSpan);
+      stale |= _leaving.sync(fromSpec);
       from = _leaving.text!;
+      // A letter of another size or weight is another letter: left in place it
+      // would change at once.
+      keepShared &= _sameShapes(fromSpec.span.style!, toSpec.span.style!);
       // Cut into other units since (words for letters, a font with other
       // ligatures): how the old ones stood says nothing about these.
       if (_stances != null && _stances!.length != from.units.length) {
@@ -785,7 +799,7 @@ class _TextMorphState extends State<TextMorph>
     final painter = _MorphPainter(
       from: from,
       to: to,
-      keepShared: widget.keepShared,
+      keepShared: keepShared,
       style: widget.morph,
       progress: _c,
       align: _alignFor(direction, defaults.textAlign),

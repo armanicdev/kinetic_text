@@ -99,21 +99,30 @@ void main() {
     }
   }, skip: !haveLeraw);
 
-  testWidgets('a sign that a new digit pushes along does not vanish',
-      (tester) async {
-    Future<int> inkOf() async => (await shoot(tester, key)).ink;
-    for (final (from, to) in [(r'$99', r'$100'), (r'$100', r'$99')]) {
-      await tester.pumpWidget(page(const SizedBox()));
-      await tester.pumpWidget(ticker(from));
-      final before = await inkOf();
-      await tester.pumpWidget(ticker(to));
-      expect(await inkOf(), closeTo(before, before * 0.03),
-          reason: '$from to $to, before any time has passed');
-      await tester.pumpAndSettle();
-      final landed = await shoot(tester, key);
-      await tester.pumpWidget(page(const SizedBox()));
-      await tester.pumpWidget(ticker(to));
-      expect((await shoot(tester, key)).worstAgainst(landed), 0);
+  testWidgets('a turn sets off from the old text as it stood', (tester) async {
+    for (final anchor in TickerAnchor.values) {
+      for (final (from, to) in [
+        ('120', '875'),
+        (r'$99', r'$100'), // the sign makes way for a digit
+        (r'$100', r'$99'),
+        ('9.9', '10.0'), // wide for narrow, in the middle
+        ('Mon', 'Tue'),
+        ('Win', 'ill'),
+      ]) {
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester.pumpWidget(ticker(from, anchor: anchor));
+        final before = await shoot(tester, key);
+        await tester.pumpWidget(ticker(to, anchor: anchor));
+        await tester.pump(); // under way, and no time has passed
+        final after = await shoot(tester, key);
+        expect(before.movedTo(after), lessThan(before.ink * 0.03),
+            reason: '$from to $to, from the ${anchor.name}');
+        await tester.pumpAndSettle();
+        final landed = await shoot(tester, key);
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester.pumpWidget(ticker(to, anchor: anchor));
+        expect((await shoot(tester, key)).worstAgainst(landed), 0);
+      }
     }
   }, skip: !haveLeraw);
 

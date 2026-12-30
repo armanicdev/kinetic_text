@@ -76,7 +76,8 @@ What is drawn:
   word opens up to join the next. It used to take its new form at once and
   jump off, leaving a gap in the word; now the two forms are exchanged.
 - The value on its way out keeps its own look. One without a `style` took on
-  that of the value replacing it.
+  that of the value replacing it, and a letter both values have took on a new
+  size or weight at once: it is exchanged now like the others.
 - The box eases from one height to another; it used to stay as tall as the
   taller of the two.
 - Under reduced motion it sits where it sits with motion: the same height, the
@@ -92,6 +93,8 @@ What is drawn:
   passes 3, 4, 5 and 6. It used to go down through 1, 0, 9 and 8.
 - A sign that a new digit pushes along — the `$` of $99 to $100 — fades out
   where it stood. It used to vanish.
+- A slot eases to the width of its new character. What stood beyond it used to
+  jump when a narrow one made way for a wide one.
 - A new colour mid-roll no longer snaps the width, and a new line height is
   laid out even where the figure is no wider for it.
 - It reads the bold-text setting and the locale.

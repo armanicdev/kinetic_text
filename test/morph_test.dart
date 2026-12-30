@@ -42,7 +42,7 @@ void main() {
         for (final (from, to, ink) in const [
           ('Autumn', 'Winter', null),
           ('12,000', '9,000', null),
-          ('Saved', 'Not sent', large), // a look of its own
+          ('Saved', 'Failed', large), // a look of its own
           // The last letter opens up to join what comes after it, or closes.
           ('گەشت', 'گەشتەکان', null),
           ('کتێبخانە', 'کتێب', null),
