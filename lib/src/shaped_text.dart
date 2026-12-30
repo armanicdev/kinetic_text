@@ -214,7 +214,11 @@ class ShapedText {
       runRanges: List.unmodifiable(runRanges),
       lay: lay,
     );
-    if (!_measureWhenAsked) shaped.units;
+    if (!_measureWhenAsked) {
+      shaped
+        ..units
+        ..lines;
+    }
     return shaped;
   }
 
@@ -486,7 +490,21 @@ class ShapedText {
     return twin;
   }
 
+  /// Whether any of the text is letter-spaced. It is the spacing that makes the
+  /// sums come out otherwise.
+  late final bool _spaced = _isSpaced(painter.text!);
+
+  static bool _isSpaced(InlineSpan span) =>
+      (span.style?.letterSpacing ?? 0) != 0 ||
+      (span.style?.wordSpacing ?? 0) != 0 ||
+      span is TextSpan && (span.children?.any(_isSpaced) ?? false);
+
   bool _breaksLikeText(TextPainter twin) {
+    if (twin.height != painter.height ||
+        twin.didExceedMaxLines != painter.didExceedMaxLines) {
+      return false;
+    }
+    if (!_spaced) return true;
     final lines = twin.computeLineMetrics();
     if (lines.length != _metrics.length) return false;
     for (var i = 0; i < lines.length; i++) {
@@ -554,6 +572,7 @@ class ShapedText {
   /// box to the last digit, and none before one it has to align. Whether a line
   /// does is the same matter of rounding as in [_layInk].
   Map<double, Path>? _byShift(TextPainter twin, int cls) {
+    if (!_spaced) return null;
     final lines = twin.computeLineMetrics();
     if (lines.length != _metrics.length) return null;
     final shifts = [

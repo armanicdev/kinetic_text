@@ -74,6 +74,15 @@ void main() {
     expect(s.classCount, greaterThan(0));
     expect(s.unitsInRange(4, 7), [1]);
     expect(s.lineRectsOf([0, 1]).length, 1);
+    final cut = ShapedText.shape(
+      span: const TextSpan(text: 'one two three', style: style),
+      text: 'one two three',
+      direction: TextDirection.ltr,
+      maxWidth: 120,
+      maxLines: 1,
+      ellipsis: '…',
+    )..dispose();
+    expect(cut.lines.single.right, cut.units.last.rect.right);
   });
 
   test('lineRectsOf groups a slice per wrapped line', () {
