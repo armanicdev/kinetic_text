@@ -46,6 +46,7 @@ void main() {
           // The last letter opens up to join what comes after it, or closes.
           ('گەشت', 'گەشتەکان', null),
           ('کتێبخانە', 'کتێب', null),
+          ('مەبلەغ', 'مەبلەغەکە', null), // as wide as it was
         ]) {
           await tester.pumpWidget(page(const SizedBox()));
           await tester.pumpWidget(morph(from, style, align));
@@ -58,6 +59,28 @@ void main() {
       }
     }
     await tester.pumpAndSettle();
+  }, skip: !haveLeraw);
+
+  test('it is the letters that change which are not shared', () {
+    // Up to the letter beside the change where that opens up, that one too
+    // where the two do not join.
+    for (final (from, to, prefix, suffix) in [
+      ('گەشت', 'گەشتەکان', 3, 0),
+      ('مەبلەغ', 'مەبلەغەکە', 5, 0),
+      ('پارە', 'پارەکەی', 4, 0),
+      ('کراوە', 'بکراوە', 0, 4),
+      ('کراوە', 'ناکراوە', 0, 5),
+      ('سڵاو ١', 'سڵاو ٢', 4, 0),
+      ('Total 1', 'Total 2', 5, 0),
+    ]) {
+      final a = shape(from);
+      final b = shape(to);
+      final diff = MorphDiff.between(a, b);
+      expect((diff.prefix, diff.suffix), (prefix, suffix),
+          reason: '$from → $to');
+      a.dispose();
+      b.dispose();
+    }
   }, skip: !haveLeraw);
 
   CustomPaint paintOf(WidgetTester tester) =>
@@ -97,10 +120,13 @@ void main() {
             await tester.pump();
             await tester.pump(second * at);
             final before = await shoot(tester, key);
-            // No time passes: nothing may move.
+            // No time passes: nothing may move, or lose the light on it.
             await tester.pumpWidget(morph(next, style));
             final after = await shoot(tester, key);
             expect(before.movedTo(after), lessThan(before.ink * 0.03),
+                reason: '$from → $to at $at → $next');
+            expect(after.darkness,
+                closeTo(before.darkness, before.darkness * 0.03 + 5),
                 reason: '$from → $to at $at → $next');
           }
         }
@@ -268,7 +294,8 @@ void main() {
       (tester) async {
     Widget morph(String text, double size) => page(
         TextMorph(text, style: TextStyle(fontSize: size), duration: second));
-    bool keeps() => (paintOf(tester).painter as dynamic).keepShared as bool;
+    bool keeps() =>
+        ((paintOf(tester).painter as dynamic).diff as MorphDiff).prefix > 0;
     await tester.pumpWidget(morph('Total 1', 20));
     await tester.pumpWidget(morph('Total 2', 20.4));
     for (var size = 21.0; size < 30; size++) {
@@ -280,6 +307,79 @@ void main() {
     expect(keeps(), isFalse);
     await tester.pumpAndSettle();
   });
+
+  testWidgets('nor does one in the span jump to its new size', (tester) async {
+    final key = GlobalKey();
+    Widget morph(String text, double size) => page(RepaintBoundary(
+        key: key,
+        child: SizedBox(
+            width: 300,
+            height: 100,
+            child: Center(
+                child: TextMorph.rich(
+                    TextSpan(children: [
+                      TextSpan(text: 'IQD ', style: TextStyle(fontSize: size)),
+                      TextSpan(text: text),
+                    ]),
+                    duration: second)))));
+    await tester.pumpWidget(morph('12,000', 20));
+    final before = await shoot(tester, key);
+    await tester.pumpWidget(morph('12,500', 40));
+    expect(
+        before.movedTo(await shoot(tester, key)), lessThan(before.ink * 0.05));
+    await tester.pumpAndSettle();
+  }, skip: !haveLeraw);
+
+  testWidgets('all of it takes a tap, with and without motion', (tester) async {
+    for (final reduce in [false, true]) {
+      var taps = 0;
+      await tester.pumpWidget(page(GestureDetector(
+        onTap: () => taps++,
+        child: SizedBox(
+            width: 300,
+            height: 60,
+            child: TextMorph('Sale', reduceMotion: reduce)),
+      )));
+      final box = tester.getRect(find.byType(GestureDetector));
+      await tester.tapAt(box.centerRight - const Offset(20, 0));
+      expect(taps, 1, reason: 'reduced: $reduce');
+    }
+  });
+
+  testWidgets('the old underline fades into the new', (tester) async {
+    final key = GlobalKey();
+    const underlined = TextStyle(
+        color: Color(0xFF000000),
+        decoration: TextDecoration.underline,
+        decorationColor: Color(0xFFFF0000),
+        decorationThickness: 2);
+    Widget morph(String text) => page(RepaintBoundary(
+        key: key,
+        child: SizedBox(
+            width: 300,
+            height: 100,
+            child: Align(
+                alignment: Alignment.centerLeft,
+                child: TextMorph(text, duration: second, style: underlined)))));
+    Future<double> red() async => (await shoot(tester, key)).redWidth;
+    await tester.pumpWidget(morph('Hi'));
+    final short = await red();
+    await tester.pumpWidget(morph('A longer label'));
+    expect(await red(), closeTo(short, 1), reason: 'the new one is not there');
+    for (var i = 0; i < 9; i++) {
+      await tester.pump(second * 0.1);
+      expect(await red(), greaterThanOrEqualTo(short - 1),
+          reason: 'what both have never dims');
+    }
+    // Cut short, it goes on from what was there.
+    await tester.pumpWidget(morph('Bye now'));
+    final before = await shoot(tester, key);
+    await tester.pumpWidget(morph('Hi'));
+    expect(
+        before.movedTo(await shoot(tester, key)), lessThan(before.ink * 0.05));
+    await tester.pumpAndSettle();
+    expect(await red(), closeTo(short, 1));
+  }, skip: !haveLeraw);
 
   testWidgets('it sits in the same place with and without motion',
       (tester) async {

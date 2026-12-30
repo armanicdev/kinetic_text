@@ -12,6 +12,22 @@ const kurdish = 'پشتڕاستکراوەتەوە لێرە';
 List<String> unitsOf(ShapedText s) =>
     [for (final u in s.units) s.text.substring(u.start, u.end)];
 
+/// Draws its letters once more behind them, 30 px lower.
+class _Echo extends TextEffect {
+  const _Echo();
+
+  @override
+  void apply(TextFrame frame, UnitSlice slice) => frame.behind.add((canvas, f) {
+        for (final u in slice.units) {
+          f.pose(u).dy += 30;
+        }
+        paintGlyphsOf(canvas, f, slice.units);
+        for (final u in slice.units) {
+          f.pose(u).dy -= 30;
+        }
+      });
+}
+
 void main() {
   setUpAll(loadLeraw);
 
@@ -180,6 +196,100 @@ void main() {
       apart.dispose();
     }, skip: !haveLeraw);
   });
+
+  group('a direction mark', () {
+    // What keeps a Kurdish name in one piece in an English sentence.
+    test('is no part of the letter it is written beside', () {
+      final plain = shape('سڵاو');
+      final s = shape('Hi \u2068سڵاو\u2069!');
+      expect(s.units.length, 7);
+      for (var i = 0; i < 4; i++) {
+        expect(s.units[i + 2].width, closeTo(plain.units[i].width, 0.5),
+            reason: 'letter $i');
+      }
+      plain.dispose();
+      s.dispose();
+      const other = 'سڵاو \u2068Ali\u2069';
+      final t = shape(other);
+      expect([for (final u in t.units.skip(4)) other.substring(u.start, u.end)],
+          ['A', 'l', 'i']);
+      t.dispose();
+    });
+
+    test('has no letter turn about the middle of the word', () async {
+      const text = '\u2068سڵاو\u2069';
+      final s = ShapedText.shape(
+        span: const TextSpan(text: text, style: leraw),
+        text: text,
+        direction: TextDirection.ltr,
+      );
+      final half = await render(
+        s,
+        (c) => paintGlyphs(
+            c,
+            posed(s, (i, pose) {
+              i == 0 ? pose.scale = 0.5 : pose.opacity = 0;
+            })),
+      );
+      final (left, right) = half.inkSpan;
+      expect((left + right) / 2 - 40, greaterThan(s.width * 0.65),
+          reason: 'the first letter is the last four tenths of it');
+      s.dispose();
+    }, skip: !haveLeraw);
+  });
+
+  test('every line is a unit, a short right-to-left one too', () {
+    // The middle of a short line was taken for a place on the line below.
+    for (final text in ['بەڵێ\nلا\nنەخێر', 'ئا\nبێ\nجێ', 'a\n\nb', 'ا\nب\n']) {
+      final s = shape(text, unit: TextUnit.line);
+      expect(unitsOf(s), text.split('\n').where((line) => line.isNotEmpty));
+      s.dispose();
+    }
+    const long = 'لێرە بەڵام هەموو ڕۆژێک سڵاو لە ئێوە';
+    final s = shape(long, unit: TextUnit.line, maxWidth: 110);
+    expect(s.lines.length, greaterThan(2));
+    expect(unitsOf(s).join(' '), long);
+    s.dispose();
+  }, skip: !haveLeraw);
+
+  test('a decor painter draws the letters where it puts them', () async {
+    final s = shape('abc');
+    final all = UnitSlice([for (final u in s.units) u.index]);
+    final frame = composeFrame(
+      shaped: s,
+      effects: [(const _Echo(), all)],
+      progress: 1,
+      time: 0,
+      reduced: false,
+      poses: List.generate(3, (_) => UnitPose()),
+    );
+    final twice = await render(s, (c) => paintFrame(c, frame));
+    final once = await render(s, (c) => s.painter.paint(c, Offset.zero));
+    expect(twice.ink, closeTo(once.ink * 2, once.ink * 0.05));
+    s.dispose();
+  });
+
+  test('an underline is no part of the letters, whichever span has it',
+      () async {
+    const underlined = TextStyle(
+        decoration: TextDecoration.underline,
+        decorationColor: Color(0xFFFF0000));
+    for (final span in [
+      TextSpan(text: 'Pay now', style: leraw.merge(underlined)),
+      TextSpan(
+          style: leraw.merge(underlined),
+          children: const [TextSpan(text: 'Pay '), TextSpan(text: 'now')]),
+    ]) {
+      final s = shape('Pay now', span: span);
+      final whole = await render(s, (c) => s.painter.paint(c, Offset.zero));
+      final lifted = await render(
+          s, (c) => paintGlyphs(c, posed(s, (_, pose) => pose.dy = -4)));
+      expect(lifted.redWidth, whole.redWidth);
+      final letter = await render(s, (c) => s.paintUnits(c, [0]));
+      expect(letter.redWidth, 0);
+      s.dispose();
+    }
+  }, skip: !haveLeraw);
 
   test('letters that fade as one show no seam where they join', () async {
     // Each in a layer of its own, the overlap of every join showed through as

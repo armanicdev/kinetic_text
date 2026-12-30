@@ -148,6 +148,110 @@ void main() {
       expect(ends, 4);
     });
 
+    group('comes as often without motion as with it', () {
+      /// When it came, in ms, to a label of [delay] and a run of a second,
+      /// reduced as [reduce] says from each of its moments on, with [acts]
+      /// done to it at theirs.
+      Future<List<int>> endsOf(
+        WidgetTester tester, {
+        required Map<int, bool> reduce,
+        Map<int, void Function(KineticController)> acts = const {},
+        int delay = 0,
+      }) async {
+        final ends = <int>[];
+        final controller = KineticController();
+        var now = 0;
+        await tester.pumpWidget(page(const SizedBox()));
+        for (; now <= 6000; now += 50) {
+          final reduced = reduce[now];
+          if (reduced != null) {
+            await tester.pumpWidget(page(
+              KineticText('abc',
+                  controller: controller,
+                  delay: Duration(milliseconds: delay),
+                  duration: const Duration(seconds: 1),
+                  effects: const [Rise()],
+                  onEnd: () => ends.add(now)),
+              reduce: reduced,
+            ));
+          }
+          acts[now]?.call(controller);
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        return ends;
+      }
+
+      void play(KineticController c) => c.play();
+      void resume(KineticController c) => c.resume();
+      void reverse(KineticController c) => c.reverse();
+      void stop(KineticController c) => c.stop();
+      void finish(KineticController c) => c.finish();
+      void reset(KineticController c) => c.reset();
+      for (final (name, acts) in [
+        ('left alone', <int, void Function(KineticController)>{}),
+        ('resumed on its way', {300: resume}),
+        ('stopped', {300: stop}),
+        ('stopped and resumed', {300: stop, 500: resume}),
+        ('stopped and finished', {300: stop, 500: finish}),
+        ('finished twice', {300: finish, 500: finish}),
+        ('reset', {300: reset}),
+        ('reset and resumed', {300: reset, 500: resume}),
+        ('reversed', {300: reverse}),
+        ('reversed and resumed', {300: reverse, 500: resume}),
+        ('played again', {300: play, 500: play}),
+        ('played again after its end', {2000: play, 4000: resume}),
+      ]) {
+        testWidgets(name, (tester) async {
+          for (final delay in [0, 400]) {
+            final moving = await endsOf(tester,
+                reduce: {0: false}, acts: acts, delay: delay);
+            final still = await endsOf(tester,
+                reduce: {0: true}, acts: acts, delay: delay);
+            expect(still.length, moving.length,
+                reason: 'delay $delay: $still for $moving');
+          }
+        });
+      }
+
+      testWidgets('reduced along the way', (tester) async {
+        for (final (reduce, acts, delay, want) in [
+          (
+            {0: false, 400: true},
+            <int, void Function(KineticController)>{},
+            0,
+            [1000]
+          ),
+          (
+            {0: false, 200: true, 400: false, 600: true},
+            <int, void Function(KineticController)>{},
+            0,
+            [1000]
+          ),
+          (
+            {0: false, 300: true},
+            <int, void Function(KineticController)>{},
+            3000,
+            [4000]
+          ),
+          (
+            {0: true, 300: false},
+            <int, void Function(KineticController)>{},
+            3000,
+            [4000]
+          ),
+          ({0: false, 600: true}, {300: stop}, 0, <int>[]),
+          ({0: false, 600: true}, {300: stop, 900: finish}, 0, [900]),
+        ]) {
+          final got =
+              await endsOf(tester, reduce: reduce, acts: acts, delay: delay);
+          expect(got.length, want.length, reason: '$reduce: $got');
+          for (var i = 0; i < want.length; i++) {
+            expect(got[i], closeTo(want[i], 100), reason: '$reduce');
+          }
+        }
+      });
+    });
+
     testWidgets('may play the label again, at the same pace without motion',
         (tester) async {
       // Reported the moment it was asked for, the end of one run started the
@@ -211,6 +315,45 @@ void main() {
     });
   });
 
+  testWidgets('motion is reduced for either of the two platform settings',
+      (tester) async {
+    // Android's "Remove animations" and iOS's "Reduce Motion".
+    final platform = tester.platformDispatcher;
+    addTearDown(platform.clearAccessibilityFeaturesTestValue);
+    Widget all(int n) => MediaQuery.fromView(
+          view: tester.view,
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Column(children: [
+              const KineticText('Hello', effects: [Float()]),
+              TextMorph('$n'),
+              TickerText('$n'),
+            ]),
+          ),
+        );
+    var n = 0;
+    Future<bool> moving() async {
+      await tester.pumpWidget(all(++n));
+      await tester.pump(quick);
+      return tester.binding.transientCallbackCount > 0;
+    }
+
+    await tester.pumpWidget(all(n));
+    expect(await moving(), isTrue);
+    for (final features in const [
+      FakeAccessibilityFeatures(disableAnimations: true),
+      FakeAccessibilityFeatures(reduceMotion: true),
+    ]) {
+      platform.accessibilityFeaturesTestValue = features;
+      await tester.pump(); // while it is on the screen
+      expect(tester.binding.transientCallbackCount, 0, reason: '$features');
+      expect(await moving(), isFalse, reason: '$features');
+      platform.clearAccessibilityFeaturesTestValue();
+      expect(await moving(), isTrue, reason: 'and back');
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('reduceMotion takes effect on a live label', (tester) async {
     Widget label({required bool? reduce}) => page(
         KineticText('abc', reduceMotion: reduce, effects: const [Float()]));
@@ -245,6 +388,33 @@ void main() {
       await tester.pumpAndSettle();
       final played = (await shoot(tester, key)).ink;
       expect(playing, lessThan(played * 0.7), reason: 'the $name');
+    }
+    // Nor for a box that opens from no width at all.
+    for (final effect in const <TextEffect>[
+      Rise(),
+      Typewriter(),
+      Wipe(),
+      Outline(),
+      Scramble(),
+    ]) {
+      await tester.pumpWidget(page(const SizedBox()));
+      for (var width = 0.0; width <= 200; width += 50) {
+        await tester.pumpWidget(
+            page(RepaintBoundary(
+                key: key,
+                child: SizedBox(
+                    width: width,
+                    child: KineticText('Settings',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        duration: const Duration(seconds: 1),
+                        effects: [effect])))),
+            duration: quick * 0.4);
+      }
+      final playing = await shoot(tester, key);
+      await tester.pumpAndSettle();
+      expect(playing.movedTo(await shoot(tester, key)), greaterThan(400),
+          reason: '$effect, a sixth of the way');
     }
     // Long after, there is nothing left to join.
     await tester.pumpWidget(page(const SizedBox()));

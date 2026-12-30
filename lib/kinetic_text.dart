@@ -21,6 +21,6 @@ export 'src/effects/reveals.dart';
 export 'src/frame.dart' hide TextFrameInternals;
 export 'src/kinetic_text_widget.dart';
 export 'src/morph.dart';
-export 'src/painter.dart';
+export 'src/painter.dart' hide paintLetters;
 export 'src/shaped_text.dart' hide ShapedTextInternals;
 export 'src/ticker.dart';

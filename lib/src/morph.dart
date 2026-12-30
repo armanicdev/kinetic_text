@@ -10,6 +10,7 @@ import 'effect.dart';
 import 'frame.dart';
 import 'internal.dart';
 import 'painter.dart';
+import 'reduced_motion.dart';
 import 'shape_spec.dart';
 import 'shaped_text.dart';
 import 'system_fonts.dart';
@@ -385,7 +386,11 @@ class MorphDiff {
   /// Shared trailing units.
   final int suffix;
 
-  /// Diff [from] and [to] by unit text.
+  /// Every unit differs.
+  static const MorphDiff nothing = MorphDiff(prefix: 0, suffix: 0);
+
+  /// Diff [from] and [to] by unit text, and by size: in another size a letter
+  /// is another letter.
   ///
   /// Where letters join, the one beside the change may take another form with
   /// it: the last letter of گەشت opens up in the middle of گەشتەکان. That is
@@ -393,37 +398,76 @@ class MorphDiff {
   static MorphDiff between(ShapedText from, ShapedText to) {
     final a = from.units;
     final b = to.units;
-    bool same(UnitBox x, UnitBox y) {
+    final sizeA = from.fontSizes;
+    final sizeB = to.fontSizes;
+    bool same(int i, int j) {
+      final x = a[i];
+      final y = b[j];
       final n = x.end - x.start;
       if (n != y.end - y.start) return false;
-      for (var i = 0; i < n; i++) {
-        if (from.text.codeUnitAt(x.start + i) !=
-            to.text.codeUnitAt(y.start + i)) {
+      for (var k = 0; k < n; k++) {
+        if (from.text.codeUnitAt(x.start + k) !=
+            to.text.codeUnitAt(y.start + k)) {
           return false;
         }
       }
-      return true;
+      return (sizeA[i] - sizeB[j]).abs() <= sizeA[i] * 0.05;
     }
 
     final max = math.min(a.length, b.length);
     var prefix = 0;
-    while (prefix < max && same(a[prefix], b[prefix])) {
+    while (prefix < max && same(prefix, prefix)) {
       prefix++;
     }
     var suffix = 0;
     while (suffix < max - prefix &&
-        same(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) {
+        same(a.length - 1 - suffix, b.length - 1 - suffix)) {
       suffix++;
     }
-    bool reformed(UnitBox x, UnitBox y) =>
-        x.direction == TextDirection.rtl &&
-        (x.width - y.width).abs() > x.rect.height * 0.02;
-    if (prefix > 0 && reformed(a[prefix - 1], b[prefix - 1])) prefix--;
-    if (suffix > 0 && reformed(a[a.length - suffix], b[b.length - suffix])) {
+
+    // Whether letters x and y, the same but for what comes after them (or
+    // before), are drawn as different shapes.
+    bool reformed(UnitBox x, UnitBox y, {required bool after}) {
+      if (x.direction != TextDirection.rtl) return false;
+      if ((x.width - y.width).abs() > x.rect.height * 0.02) return true;
+      // As wide in both forms, an ع gives nothing away: does it join?
+      return after
+          ? _joined(from.text, x.end) != _joined(to.text, y.end)
+          : _joined(from.text, x.start) != _joined(to.text, y.start);
+    }
+
+    // One that changes may change the one it joins, and so on up the word.
+    while (prefix > 0 && reformed(a[prefix - 1], b[prefix - 1], after: true)) {
+      prefix--;
+      if (!_joined(from.text, a[prefix].start)) break;
+    }
+    while (suffix > 0 &&
+        reformed(a[a.length - suffix], b[b.length - suffix], after: false)) {
       suffix--;
+      if (!_joined(from.text, a[a.length - 1 - suffix].end)) break;
     }
     return MorphDiff(prefix: prefix, suffix: suffix);
   }
+
+  /// Whether the letters on either side of [at] in [text] join there.
+  static bool _joined(String text, int at) {
+    if (at <= 0 || at >= text.length) return false;
+    if (ShapedText.directionOf(text[at]) != TextDirection.rtl) return false;
+    var i = at - 1;
+    while (i > 0 && _mark.hasMatch(text[i])) {
+      i--; // a vowel sign sits on its letter, and joins nothing
+    }
+    return ShapedText.directionOf(text[i]) == TextDirection.rtl &&
+        !_joinNothingAfter.contains(text[i]);
+  }
+
+  static final RegExp _mark = RegExp(r'\p{M}', unicode: true);
+
+  /// The Arabic letters that join the one before them, or none, but never the
+  /// one after: Joining_Type R and U of the Unicode Character Database.
+  static const String _joinNothingAfter =
+      'ءآأؤإاةدذرزوٱٲٳٴٵٶٷڈډڊڋڌڍڎڏڐڑڒړڔڕږڗژڙ'
+      'ۀۃۄۅۆۇۈۉۊۋۍۏےۓەۮۯݙݚݛݫݬݱݳݴݸݹ';
 }
 
 /// A label that rewrites itself in place: when [text] changes, the letters the
@@ -539,7 +583,8 @@ class TextMorph extends StatefulWidget {
   /// Draw the first value in on mount (from nothing).
   final bool intro;
 
-  /// Null reads the platform "disable animations" flag.
+  /// Null follows the platform: Android's "Remove animations", iOS's "Reduce
+  /// Motion".
   final bool? reduceMotion;
 
   /// Null speaks the current [text].
@@ -555,7 +600,10 @@ class TextMorph extends StatefulWidget {
 }
 
 class _TextMorphState extends State<TextMorph>
-    with SingleTickerProviderStateMixin, SystemFontsMixin {
+    with
+        SingleTickerProviderStateMixin,
+        SystemFontsMixin,
+        WidgetsBindingObserver {
   late final AnimationController _c;
   bool _reduced = false;
 
@@ -573,15 +621,19 @@ class _TextMorphState extends State<TextMorph>
   /// The value on its way out; empty while nothing moves.
   final _Shaped _leaving = _Shaped();
 
+  /// What the two values share, and how many units each had when that was
+  /// settled: as the exchange starts, for the whole of it. A size animated from
+  /// outside is followed, and does not break up the word half-way.
+  MorphDiff _diff = MorphDiff.nothing;
+  (int, int)? _cut;
+
   /// Mid-flight when the text changed: how each letter of the leaving value
-  /// stood, how large the box was, and what else was still on the screen.
-  List<UnitPose>? _stances;
+  /// stood, how much of its underline was there, how large the box was, and
+  /// what else was still on the screen.
+  List<_Stance>? _stances;
+  double _startDecor = 1;
   Size? _startSize;
   List<_Trace> _traces = const [];
-
-  /// Whether the two values are set in different sizes; null until it is seen
-  /// how the exchange starts. A size animated from outside is not another one.
-  bool? _resized;
 
   _MorphPainter? _painter;
 
@@ -596,6 +648,7 @@ class _TextMorphState extends State<TextMorph>
     )..addStatusListener(_onStatus);
     if (!widget.intro) _from = _to;
     _fromStyle = widget.style;
+    WidgetsBinding.instance.addObserver(this);
   }
 
   bool _introduced = false;
@@ -609,10 +662,11 @@ class _TextMorphState extends State<TextMorph>
     if (_c.value < 1) _c.forward();
   }
 
+  @override
+  void didChangeAccessibilityFeatures() => setState(_readMotionSetting);
+
   void _readMotionSetting() {
-    _reduced = widget.reduceMotion ??
-        MediaQuery.maybeDisableAnimationsOf(context) ??
-        false;
+    _reduced = reducesMotion(context, widget.reduceMotion);
     if (_reduced && _c.value < 1) _c.value = 1;
   }
 
@@ -634,7 +688,9 @@ class _TextMorphState extends State<TextMorph>
       t.text.dispose();
     }
     _traces = const [];
+    _cut = null;
     _stances = null;
+    _startDecor = 1;
     _startSize = null;
   }
 
@@ -657,6 +713,7 @@ class _TextMorphState extends State<TextMorph>
       // value. The other finishes leaving behind it.
       keep = flying.mostlyLeaving(p);
       _startSize = flying.sizeAt(p);
+      _startDecor = flying.decorAt(p, ofLeaving: keep);
       _stances = flying.stancesAt(p, ofLeaving: keep);
       final other = keep ? _shown : _leaving;
       final (kept, gone) = flying.tracesAt(p, ofLeaving: !keep);
@@ -674,7 +731,7 @@ class _TextMorphState extends State<TextMorph>
     }
     _to = widget.text;
     _toSpan = widget.span;
-    _resized = null;
+    _cut = null;
     if (_reduced) {
       _forgetFlight();
     } else {
@@ -684,6 +741,7 @@ class _TextMorphState extends State<TextMorph>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _c.dispose();
     _shown.clear();
     _forgetFlight();
@@ -727,28 +785,31 @@ class _TextMorphState extends State<TextMorph>
       // [alignment] and all, running over on the side the text runs to.
       final style = defaults.style.merge(widget.style);
       final rich = _toSpan;
-      return spoken(OverflowBox(
-        alignment: _alignFor(direction, defaults.textAlign),
-        minWidth: 0,
-        maxWidth: double.infinity,
-        minHeight: 0,
-        maxHeight: double.infinity,
-        fit: OverflowBoxFit.deferToChild,
-        child: rich == null
-            ? Text(
-                _to,
-                style: style,
-                strutStyle: strutOf(style),
-                maxLines: 1,
-                textDirection: direction,
-              )
-            : Text.rich(
-                rich,
-                style: style,
-                strutStyle: strutOf(style),
-                maxLines: 1,
-                textDirection: direction,
-              ),
+      return spoken(Listener(
+        behavior: HitTestBehavior.opaque, // all of the box, as with motion
+        child: OverflowBox(
+          alignment: _alignFor(direction, defaults.textAlign),
+          minWidth: 0,
+          maxWidth: double.infinity,
+          minHeight: 0,
+          maxHeight: double.infinity,
+          fit: OverflowBoxFit.deferToChild,
+          child: rich == null
+              ? Text(
+                  _to,
+                  style: style,
+                  strutStyle: strutOf(style),
+                  maxLines: 1,
+                  textDirection: direction,
+                )
+              : Text.rich(
+                  rich,
+                  style: style,
+                  strutStyle: strutOf(style),
+                  maxLines: 1,
+                  textDirection: direction,
+                ),
+        ),
       ));
     }
     final bold = MediaQuery.boldTextOf(context);
@@ -776,24 +837,20 @@ class _TextMorphState extends State<TextMorph>
       );
     }
 
-    final toSpec = specOf(_to, widget.style, _toSpan);
-    var stale = _shown.sync(toSpec);
+    var stale = _shown.sync(specOf(_to, widget.style, _toSpan));
     final to = _shown.text!;
-    var keepShared = widget.keepShared;
     final ShapedText from;
     if (_c.value < 1) {
-      final fromSpec = specOf(_from, _fromStyle, _fromSpan);
-      stale |= _leaving.sync(fromSpec);
+      stale |= _leaving.sync(specOf(_from, _fromStyle, _fromSpan));
       from = _leaving.text!;
-      // In another size a letter is another letter: kept, it would jump from
-      // the one to the other.
-      final before = fromSpec.span.style!.fontSize ?? kDefaultFontSize;
-      final after = toSpec.span.style!.fontSize ?? kDefaultFontSize;
-      keepShared &= !(_resized ??= (after - before).abs() > before * 0.05);
-      // Cut into other units since (words for letters, a font with other
-      // ligatures): how the old ones stood says nothing about these.
-      if (_stances != null && _stances!.length != from.units.length) {
-        _stances = null;
+      final cut = (from.units.length, to.units.length);
+      if (_cut != cut) {
+        // The start of the exchange, or cut into other units since (words for
+        // letters, a font with other ligatures).
+        _cut = cut;
+        _diff = MorphDiff.between(from, to);
+        // How the old ones stood says nothing about these.
+        if (_stances?.length != cut.$1) _stances = null;
       }
     } else {
       from = to; // at rest: one text, never measured letter by letter
@@ -802,13 +859,14 @@ class _TextMorphState extends State<TextMorph>
     final painter = _MorphPainter(
       from: from,
       to: to,
-      keepShared: keepShared,
+      diff: widget.keepShared ? _diff : MorphDiff.nothing,
       style: widget.morph,
       progress: _c,
       align: _alignFor(direction, defaults.textAlign),
       fromAlign: _alignFor(directionOf(_from), defaults.textAlign),
       widthCurve: widget.widthCurve,
       startSize: _startSize,
+      startDecor: _startDecor,
       stances: _stances,
       traces: _traces,
       stale: stale,
@@ -866,10 +924,50 @@ class _Shaped {
   }
 }
 
+/// How a letter stands in an exchange: its pose, and the light on it.
+class _Stance extends UnitPose {
+  Color? glint;
+
+  @override
+  void reset() {
+    super.reset();
+    glint = null;
+  }
+
+  /// Stand as [other] does — or no more so than [rest] (1 → 0) says.
+  void follow(_Stance other, [double rest = 1]) {
+    dx = other.dx * rest;
+    dy = other.dy * rest;
+    scale = lerp(1, other.scale, rest);
+    scaleY = lerp(1, other.scaleY, rest);
+    opacity = lerp(1, other.opacity, rest);
+    blur = other.blur * rest;
+    rotation = other.rotation * rest;
+    rotateX = other.rotateX * rest;
+    rotateY = other.rotateY * rest;
+    pivot = other.pivot;
+    glint = other.glint;
+    dim(rest);
+  }
+
+  /// Leave [by] (1 → 0) of the light.
+  void dim(double by) {
+    final light = glint;
+    if (light != null) glint = light.withValues(alpha: light.a * by);
+  }
+
+  /// Put [light] on top of the light there is.
+  void shine(Color? light) {
+    if (light == null) return;
+    final under = glint;
+    glint = under == null ? light : Color.alphaBlend(light, under);
+  }
+}
+
 /// Letters of a value that was on the screen when an exchange was cut short,
 /// and that the next one does not take over: they finish leaving on their own.
 class _Trace {
-  _Trace(this.text, this.units, this.stances, this.align);
+  _Trace(this.text, this.units, this.stances, this.decor, this.align);
 
   final ShapedText text;
 
@@ -877,13 +975,16 @@ class _Trace {
   final List<int> units;
 
   /// How each unit of [text] stood when it was cut short.
-  final List<UnitPose> stances;
+  final List<_Stance> stances;
+
+  /// How much of its underline was there then.
+  final double decor;
 
   /// Where [text] sits in the box.
   final Alignment align;
 
-  late final List<UnitPose> poses =
-      List.generate(text.units.length, (_) => UnitPose());
+  late final List<_Stance> poses =
+      List.generate(text.units.length, (_) => _Stance());
 }
 
 /// The box round a morph: as wide as the exchange has got, laid out again only
@@ -981,13 +1082,14 @@ class _MorphPainter extends CustomPainter {
   _MorphPainter({
     required this.from,
     required this.to,
-    required this.keepShared,
+    required this.diff,
     required this.style,
     required this.progress,
     required this.align,
     required this.fromAlign,
     required this.widthCurve,
     required this.startSize,
+    required this.startDecor,
     required this.stances,
     required this.traces,
     required this.stale,
@@ -999,7 +1101,7 @@ class _MorphPainter extends CustomPainter {
   /// left: past the end of the run only the numbers taken from it are good.
   final ShapedText from;
   final ShapedText to;
-  final bool keepShared;
+  final MorphDiff diff;
   final MorphStyle style;
   final Animation<double> progress;
 
@@ -1013,8 +1115,12 @@ class _MorphPainter extends CustomPainter {
   /// How large the box was when this exchange cut another one short.
   final Size? startSize;
 
+  /// How much of [from]'s underline was there then: all of it, unless this
+  /// exchange cut another one short.
+  final double startDecor;
+
   /// How each letter of [from] stood when this exchange cut another one short.
-  final List<UnitPose>? stances;
+  final List<_Stance>? stances;
 
   /// What else was on the screen then, the oldest first.
   final List<_Trace> traces;
@@ -1023,9 +1129,6 @@ class _MorphPainter extends CustomPainter {
   final bool stale;
 
   // Everything below is worked out by the first frame that moves.
-  late final MorphDiff diff = keepShared
-      ? MorphDiff.between(from, to)
-      : const MorphDiff(prefix: 0, suffix: 0);
 
   /// Which way a numeric exchange turns.
   late final bool up = () {
@@ -1033,10 +1136,10 @@ class _MorphPainter extends CustomPainter {
     final b = firstNumberIn(to.text);
     return a == null || b == null || b >= a;
   }();
-  late final List<UnitPose> _fromPoses =
-      List.generate(from.units.length, (_) => UnitPose());
-  late final List<UnitPose> _toPoses =
-      List.generate(to.units.length, (_) => UnitPose());
+  late final List<_Stance> _fromPoses =
+      List.generate(from.units.length, (_) => _Stance());
+  late final List<_Stance> _toPoses =
+      List.generate(to.units.length, (_) => _Stance());
   late final List<int> _fromMid = _middleOf(from);
   late final List<int> _toMid = _middleOf(to);
   late final List<int> _outRanks = _sweepRanks(from, _fromMid);
@@ -1113,21 +1216,19 @@ class _MorphPainter extends CustomPainter {
       ? 0
       : ((p - style.enterStart) / (1 - style.enterStart)).clamp(0.0, 1.0);
 
-  /// Put the leaving letters where they are at [p]; [glint] is told of every
-  /// sheen on them.
-  void _poseLeaving(double p, void Function(int unit, Color glint)? glint) =>
+  /// Put the leaving letters where they are at [p].
+  void _poseLeaving(double p) =>
       // The new text draws the letters the two share.
-      _exit(p, _fromPoses, _fromMid, _outRanks, stances, glint);
+      _exit(p, _fromPoses, _fromMid, _outRanks, stances);
 
   /// Put [units] on their way out at [p], from their [stances] if they were
   /// cut short, and every other unit of the text out of sight.
   void _exit(
     double p,
-    List<UnitPose> poses,
+    List<_Stance> poses,
     List<int> units,
     List<int> ranks,
-    List<UnitPose>? stances,
-    void Function(int unit, Color glint)? glint,
+    List<_Stance>? stances,
   ) {
     for (final pose in poses) {
       pose
@@ -1139,21 +1240,18 @@ class _MorphPainter extends CustomPainter {
     for (var k = 0; k < n; k++) {
       final i = units[k];
       final pose = poses[i];
-      stances == null ? pose.reset() : _copy(stances[i], pose);
+      stances == null ? pose.reset() : pose.follow(stances[i]);
       final local = staggered(outP, ranks[k], n, style.stagger);
       style.exit(pose, style.exitCurve.transform(local), _lineHeight, up);
-      final g = glint == null ? null : style.glint(local, ranks[k], n);
-      if (g != null) glint!(i, g);
+      pose
+        ..dim(1 - local)
+        ..shine(style.glint(local, ranks[k], n));
     }
   }
 
   /// Put the new text's letters where they are at [p], in a box of [size]:
   /// the shared ones glide from where they were, the others arrive.
-  void _poseArriving(
-    double p,
-    Size size,
-    void Function(int unit, Color glint)? glint,
-  ) {
+  void _poseArriving(double p, Size size) {
     for (final pose in _toPoses) {
       pose.reset();
     }
@@ -1166,7 +1264,7 @@ class _MorphPainter extends CustomPainter {
         if (i >= n) break;
         final j = _sharedWith(i);
         final pose = _toPoses[i];
-        if (stances != null) _soften(stances![j], pose, rest);
+        if (stances != null) pose.follow(stances![j], rest);
         pose
           ..dx += (shift.dx + from.units[j].rect.left - to.units[i].rect.left) *
               rest
@@ -1176,12 +1274,10 @@ class _MorphPainter extends CustomPainter {
     final inP = _inAt(p);
     final m = _toMid.length;
     for (var k = 0; k < m; k++) {
-      final i = _toMid[k];
+      final pose = _toPoses[_toMid[k]];
       final local = staggered(inP, _inRanks[k], m, style.stagger);
-      style.enter(
-          _toPoses[i], style.enterCurve.transform(local), _lineHeight, up);
-      final g = glint == null ? null : style.glint(local, _inRanks[k], m);
-      if (g != null) glint!(i, g);
+      style.enter(pose, style.enterCurve.transform(local), _lineHeight, up);
+      pose.shine(style.glint(local, _inRanks[k], m));
     }
   }
 
@@ -1196,30 +1292,10 @@ class _MorphPainter extends CustomPainter {
   int _sharedWith(int i) =>
       i < diff.prefix ? i : from.units.length - (to.units.length - i);
 
-  static void _copy(UnitPose of, UnitPose into) => into
-    ..dx = of.dx
-    ..dy = of.dy
-    ..scale = of.scale
-    ..scaleY = of.scaleY
-    ..opacity = of.opacity
-    ..blur = of.blur
-    ..rotation = of.rotation
-    ..rotateX = of.rotateX
-    ..rotateY = of.rotateY
-    ..pivot = of.pivot;
-
-  /// What [rest] (1 → 0) leaves of the pose [of] had.
-  static void _soften(UnitPose of, UnitPose into, double rest) => into
-    ..dx = of.dx * rest
-    ..dy = of.dy * rest
-    ..scale = lerp(1, of.scale, rest)
-    ..scaleY = lerp(1, of.scaleY, rest)
-    ..opacity = lerp(1, of.opacity, rest)
-    ..blur = of.blur * rest
-    ..rotation = of.rotation * rest
-    ..rotateX = of.rotateX * rest
-    ..rotateY = of.rotateY * rest
-    ..pivot = of.pivot;
+  /// How much of the underlines and backgrounds is the new text's at [p]. They
+  /// cross-fade, at the pace of the box they lie in.
+  double _decorAt(double p) =>
+      p >= 1 ? 1 : widthCurve.transform(p).clamp(0.0, 1.0);
 
   // --- being cut short -------------------------------------------------------
 
@@ -1227,27 +1303,31 @@ class _MorphPainter extends CustomPainter {
   /// arriving.
   bool mostlyLeaving(double p) {
     if (_fromMid.isEmpty || _toMid.isEmpty) return false;
-    _poseLeaving(p, null);
-    _poseArriving(p, _boxAt(p), null);
+    _poseLeaving(p);
+    _poseArriving(p, _boxAt(p));
     double presence(List<UnitPose> poses, List<int> of) =>
         of.fold<double>(0, (sum, i) => sum + poses[i].opacity) / of.length;
     return presence(_fromPoses, _fromMid) > presence(_toPoses, _toMid);
   }
 
+  /// How much of the underline of [from], or of [to], is there at [p].
+  double decorAt(double p, {required bool ofLeaving}) =>
+      ofLeaving ? startDecor * (1 - _decorAt(p)) : _decorAt(p);
+
   /// How every letter of one of the two texts stands at [p]: [from], or [to].
-  List<UnitPose> stancesAt(double p, {required bool ofLeaving}) {
+  List<_Stance> stancesAt(double p, {required bool ofLeaving}) {
     final size = _boxAt(p);
-    _poseArriving(p, size, null);
+    _poseArriving(p, size);
     if (!ofLeaving) return _toPoses;
-    _poseLeaving(p, null);
+    _poseLeaving(p);
     // The shared letters are drawn as the new text's: seen from the old one.
     for (var i = 0; i < _toPoses.length; i++) {
       if (i == diff.prefix) i += _toMid.length;
       if (i >= _toPoses.length) break;
       final j = _sharedWith(i);
       final shift = _shiftIn(size);
-      _copy(_toPoses[i], _fromPoses[j]);
       _fromPoses[j]
+        ..follow(_toPoses[i])
         ..dx += to.units[i].rect.left - from.units[j].rect.left - shift.dx
         ..dy -= shift.dy;
     }
@@ -1262,16 +1342,20 @@ class _MorphPainter extends CustomPainter {
     final all = <_Trace>[];
     for (var i = 0; i < traces.length; i++) {
       final t = traces[i];
-      _exit(p, t.poses, t.units, _traceRanks[i], t.stances, null);
-      all.add(_Trace(t.text, t.units, t.poses, t.align));
+      _exit(p, t.poses, t.units, _traceRanks[i], t.stances);
+      all.add(_Trace(
+          t.text, t.units, t.poses, t.decor * (1 - _decorAt(p)), t.align));
     }
+    final decor = decorAt(p, ofLeaving: ofLeaving);
     if (ofLeaving) {
-      _poseLeaving(p, null);
-      all.add(_Trace(from, _fromMid, _fromPoses, fromAlign));
+      _poseLeaving(p);
+      all.add(_Trace(from, _fromMid, _fromPoses, decor, fromAlign));
     } else {
-      all.add(_Trace(to, _toMid, _toPoses, align));
+      all.add(_Trace(to, _toMid, _toPoses, decor, align));
     }
-    bool there(_Trace t) => t.units.any((u) => t.stances[u].opacity > 0.02);
+    bool there(_Trace t) =>
+        (t.text.hasDecorations && t.decor > 0.02) ||
+        t.units.any((u) => t.stances[u].opacity > 0.02);
     final kept = all.where(there).toList();
     // A label that changes every frame: the oldest are the faintest.
     while (kept.length > _mostTraces) {
@@ -1297,29 +1381,63 @@ class _MorphPainter extends CustomPainter {
       to.painter.paint(canvas, toOrigin);
       return;
     }
-    TextFrame frameOf(ShapedText s, List<UnitPose> poses) =>
-        TextFrame(shaped: s, progress: p, time: 0, poses: poses);
-    void Function(int, Color) glintsOf(TextFrame frame) =>
-        (unit, color) => frame.ink.add(InkPass(
-              units: [unit],
-              color: color,
-              blendMode: BlendMode.srcATop,
-            ));
+    _paintDecorations(canvas, size, p);
+    void letters(ShapedText s, List<_Stance> poses, Offset origin) {
+      final frame = TextFrame(shaped: s, progress: p, time: 0, poses: poses);
+      for (var i = 0; i < poses.length; i++) {
+        final glint = poses[i].glint;
+        if (glint == null || glint.a <= 0) continue;
+        frame.ink.add(InkPass(
+          units: [i],
+          color: glint,
+          blendMode: BlendMode.srcATop,
+        ));
+      }
+      paintLetters(canvas, frame, origin);
+    }
 
     for (var i = 0; i < traces.length; i++) {
       final t = traces[i];
-      _exit(p, t.poses, t.units, _traceRanks[i], t.stances, null);
-      paintGlyphs(canvas, frameOf(t.text, t.poses),
-          origin: _origin(t.text, size, t.align));
+      _exit(p, t.poses, t.units, _traceRanks[i], t.stances);
+      letters(t.text, t.poses, _origin(t.text, size, t.align));
     }
     if (_fromMid.isNotEmpty) {
-      final frame = frameOf(from, _fromPoses);
-      _poseLeaving(p, glintsOf(frame));
-      paintGlyphs(canvas, frame, origin: _origin(from, size, fromAlign));
+      _poseLeaving(p);
+      letters(from, _fromPoses, _origin(from, size, fromAlign));
     }
-    final frame = frameOf(to, _toPoses);
-    _poseArriving(p, size, glintsOf(frame));
-    paintGlyphs(canvas, frame, origin: toOrigin);
+    _poseArriving(p, size);
+    letters(to, _toPoses, toOrigin);
+  }
+
+  /// The underlines and backgrounds lie under the letters and do not move with
+  /// them: the old ones fade into the new. Added up, not laid over one
+  /// another, so where both are the same nothing shows of it.
+  void _paintDecorations(Canvas canvas, Size size, double p) {
+    final e = _decorAt(p);
+    final all = [
+      for (final t in traces) (t.text, t.align, t.decor * (1 - e)),
+      (from, fromAlign, startDecor * (1 - e)),
+      (to, align, e),
+    ].where((d) => d.$1.hasDecorations && d.$3 > 0).toList();
+    if (all.isEmpty) return;
+    var bounds = Rect.zero;
+    for (final (text, align, _) in all) {
+      bounds = bounds
+          .expandToInclude(text.paintBounds.shift(_origin(text, size, align)));
+    }
+    canvas.saveLayer(bounds, Paint());
+    for (final (text, align, weight) in all) {
+      final origin = _origin(text, size, align);
+      canvas.saveLayer(
+          bounds,
+          Paint()
+            ..color = Color.fromRGBO(0, 0, 0, weight)
+            ..blendMode = BlendMode.plus);
+      canvas.translate(origin.dx, origin.dy);
+      text.paintDecorations(canvas);
+      canvas.restore();
+    }
+    canvas.restore();
   }
 
   @override
@@ -1327,13 +1445,15 @@ class _MorphPainter extends CustomPainter {
       stale ||
       oldDelegate.from != from ||
       oldDelegate.to != to ||
-      oldDelegate.keepShared != keepShared ||
+      oldDelegate.diff.prefix != diff.prefix ||
+      oldDelegate.diff.suffix != diff.suffix ||
       oldDelegate.progress != progress ||
       oldDelegate.style != style ||
       oldDelegate.align != align ||
       oldDelegate.fromAlign != fromAlign ||
       oldDelegate.widthCurve != widthCurve ||
       oldDelegate.startSize != startSize ||
+      oldDelegate.startDecor != startDecor ||
       !identical(oldDelegate.stances, stances) ||
       !identical(oldDelegate.traces, traces);
 }

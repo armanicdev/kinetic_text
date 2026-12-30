@@ -543,12 +543,16 @@ class ShapedText {
       return;
     }
     _paintDecorations(canvas);
+    _paintTwins(canvas, skip);
+  }
+
+  void _paintTwins(Canvas canvas, List<bool>? skip) {
     final geometry = _geometry;
     for (var c = 0; c < geometry.members.length; c++) {
       final members = geometry.members[c];
       var cut = 0;
       for (final i in members) {
-        if (skip[i]) cut++;
+        if (skip != null && skip[i]) cut++;
       }
       if (cut == members.length) continue; // the whole class is elsewhere
       if (cut == 0) {
@@ -557,7 +561,7 @@ class ShapedText {
       }
       canvas.save();
       for (final i in members) {
-        if (skip[i]) {
+        if (skip![i]) {
           canvas.clipRect(geometry.cells[i],
               clipOp: ui.ClipOp.difference, doAntiAlias: false);
         }
@@ -638,19 +642,17 @@ class ShapedText {
       (r >= 0x10800 && r <= 0x10FFF) ||
       (r >= 0x1E800 && r <= 0x1EFFF);
 
+  /// Every span counts, one that only carries a style for its children too.
   static bool _isDecorated(InlineSpan span) {
-    var found = false;
-    span.visitChildren((s) {
-      final st = s.style;
-      if (st != null &&
-          ((st.decoration != null && st.decoration != TextDecoration.none) ||
-              st.background != null ||
-              st.backgroundColor != null)) {
-        found = true;
-      }
-      return !found;
-    });
-    return found;
+    final style = span.style;
+    if (style != null &&
+        ((style.decoration != null &&
+                style.decoration != TextDecoration.none) ||
+            style.background != null ||
+            style.backgroundColor != null)) {
+      return true;
+    }
+    return span is TextSpan && (span.children?.any(_isDecorated) ?? false);
   }
 }
 
@@ -670,6 +672,34 @@ extension ShapedTextInternals on ShapedText {
 
   /// Whether an underline or a background is drawn apart from the letters.
   bool get hasDecorations => _decorated;
+
+  /// Paint the underlines and backgrounds alone.
+  void paintDecorations(Canvas canvas) => _paintDecorations(canvas);
+
+  /// [ShapedText.paintExcept] without the underlines and backgrounds.
+  void paintBare(Canvas canvas, List<bool>? skip) => _paintTwins(canvas, skip);
+
+  /// The font size each unit is set in, before any text scaling.
+  List<double> get fontSizes {
+    final units = this.units;
+    final sizes = List<double>.filled(units.length, kDefaultFontSize);
+    var offset = 0;
+    var i = 0;
+    void walk(InlineSpan span, double above) {
+      final size = span.style?.fontSize ?? above;
+      offset += span is TextSpan ? span.text?.length ?? 0 : 1;
+      while (i < units.length && units[i].start < offset) {
+        sizes[i++] = size;
+      }
+      if (span is! TextSpan) return;
+      for (final c in span.children ?? const <InlineSpan>[]) {
+        walk(c, size);
+      }
+    }
+
+    walk(painter.text!, kDefaultFontSize);
+    return sizes;
+  }
 
   /// The height of the tallest line.
   double get tallestLine => _tallestLine;
@@ -889,11 +919,16 @@ class _Measure {
         missing = 0;
       } else if (truncated) {
         if (++missing >= _patience) return;
-      } else if (!_extend(start, offset)) {
+      } else if (!_format.hasMatch(g) && !_extend(start, offset)) {
         open ??= start;
       }
     }
   }
+
+  /// A direction mark or an isolate has no width, and nothing to move. Taken
+  /// for part of the letter it is written beside, it would stretch that
+  /// letter's box to wherever the change of direction has put it.
+  static final RegExp _format = RegExp(r'^\p{Cf}+$', unicode: true);
 
   /// Take `[start, end)` into the unit right before it; false when there is
   /// none, or when it has no box even so.
@@ -936,17 +971,23 @@ class _Measure {
   }
 
   void _lines() {
-    for (final l in lines) {
-      final probe = Offset((l.left + l.right) / 2, (l.top + l.bottom) / 2);
-      final pos = painter.getPositionForOffset(probe);
-      final range = painter.getLineBoundary(pos);
-      if (!range.isValid || range.isCollapsed) continue;
+    // In text order. Asked for by a point in its middle, a short right-to-left
+    // line that ends in a line break is taken for the one below it.
+    var at = 0;
+    while (at < text.length) {
+      final range = painter.getLineBoundary(TextPosition(offset: at));
+      if (!range.isValid) return; // past the last line shown
+      if (range.end <= at) {
+        at++; // a line break belongs to no line
+        continue;
+      }
       // Trim trailing whitespace so the box hugs the ink.
       var end = range.end;
       while (end > range.start && _isSpace(text[end - 1])) {
         end--;
       }
       if (end > range.start) _add(range.start, end);
+      at = range.end;
     }
   }
 
@@ -1002,12 +1043,9 @@ class _Measure {
       final rtl = units[first].direction == TextDirection.rtl;
       (rtl ? cursive : spaced).add((first, i));
     }
-    if (spaced.isEmpty && cursive.isEmpty) return;
-    final set = shaped._lay(painter.text!, free: true);
     final ends = <int, int>{}; // first unit of a glyph → its last
-    if (spaced.isNotEmpty) _bySpacing(spaced, set, ends);
-    if (cursive.isNotEmpty) _byTurningOff(cursive, set, ends);
-    set.dispose();
+    if (spaced.isNotEmpty) _bySpacing(spaced, ends);
+    if (cursive.isNotEmpty) _byTurningOff(cursive, ends);
     if (ends.isEmpty) return;
 
     final merged = <UnitBox>[];
@@ -1036,15 +1074,13 @@ class _Measure {
   /// letters in it. Spaced one pixel further, a letter of its own grows by
   /// one, the two of an `fi` by a half each, the three of an `ffi` by a third:
   /// letters that make up one pixel between them are one glyph.
-  void _bySpacing(
-    List<(int, int)> runs,
-    TextPainter set,
-    Map<int, int> ends,
-  ) {
-    final spaced = shaped._lay(_spacedOut(painter.text!), free: true);
-    double part(int i) =>
-        (_widthOf(units[i], spaced) - _widthOf(units[i], set)).abs();
-    for (final (from, to) in runs) {
+  void _bySpacing(List<(int, int)> runs, Map<int, int> ends) {
+    final sample = _Sample(this, runs);
+    final spaced = shaped._lay(_spacedOut(sample.span), free: true);
+    for (final (from, to, shift) in sample.runs) {
+      double part(int i) =>
+          (_widthOf(units[i], spaced, shift) - sample.widthOf(units[i], shift))
+              .abs();
       for (var i = from; i < to; i++) {
         var last = i;
         var sum = part(i);
@@ -1059,53 +1095,63 @@ class _Measure {
         i = last;
       }
     }
+    sample.dispose();
     spaced.dispose();
   }
 
   /// Letters that join are not to be spaced, and newer engines do not. But
   /// with ligatures turned off for ONE letter its glyph falls apart: every
   /// letter that was in it takes a width of its own, and no other changes.
-  /// Unless some letter changes with ligatures off for the whole text, there
-  /// are none, and that is the end of it.
-  void _byTurningOff(
-    List<(int, int)> runs,
-    TextPainter set,
-    Map<int, int> ends,
-  ) {
+  void _byTurningOff(List<(int, int)> runs, Map<int, int> ends) {
+    final sample = _Sample(this, runs);
     TextPainter without(List<(int, int)> ranges) =>
-        shaped._lay(_withoutLigatures(painter.text!, ranges), free: true);
-    bool changes(int i, TextPainter off) =>
-        (_widthOf(units[i], off) - _widthOf(units[i], set)).abs() > 0.01;
+        shaped._lay(_withoutLigatures(sample.span, ranges), free: true);
+    bool changes(int i, int shift, TextPainter off) =>
+        (_widthOf(units[i], off, shift) - sample.widthOf(units[i], shift))
+            .abs() >
+        0.01;
 
-    final all = without([(0, text.length)]);
-    var left = [
-      for (final (from, to) in runs)
-        if (Iterable<int>.generate(to - from + 1, (k) => from + k)
-            .any((i) => changes(i, all)))
-          (from, to),
-    ];
+    // Off for all of them, first: a letter that keeps its width then is part
+    // of no glyph but its own. Mostly that is every letter, and the end of it.
+    var left = <(int, int, int)>[];
+    final all = without([(0, sample.length)]);
+    for (final (from, to, shift) in sample.runs) {
+      for (var i = from; i <= to; i++) {
+        final first = i;
+        while (i <= to && changes(i, shift, all)) {
+          i++;
+        }
+        if (i - first > 1) left.add((first, i - 1, shift));
+      }
+    }
     all.dispose();
-    // The first letter of every run at once, then the first past its glyph.
+    // Then for the first letter of every row that changed, all at once, and
+    // for the first past the glyph that is in.
     while (left.isNotEmpty) {
-      final off = without(
-          [for (final (from, _) in left) (units[from].start, units[from].end)]);
-      final rest = <(int, int)>[];
-      for (final (from, to) in left) {
+      final off = without([
+        for (final (from, _, shift) in left)
+          (units[from].start + shift, units[from].end + shift),
+      ]);
+      final rest = <(int, int, int)>[];
+      for (final (from, to, shift) in left) {
         var last = from;
-        while (last < to && changes(last + 1, off)) {
+        while (last < to && changes(last + 1, shift, off)) {
           last++;
         }
         if (last > from) ends[from] = last;
-        if (last + 1 < to) rest.add((last + 1, to));
+        if (last + 1 < to) rest.add((last + 1, to, shift));
       }
       off.dispose();
       left = rest;
     }
+    sample.dispose();
   }
 
-  static double _widthOf(UnitBox u, TextPainter painter) => painter
-      .getBoxesForSelection(
-          TextSelection(baseOffset: u.start, extentOffset: u.end))
+  /// The width of [u] in [painter], where its text stands [shift] code units
+  /// further on.
+  static double _widthOf(UnitBox u, TextPainter painter, int shift) => painter
+      .getBoxesForSelection(TextSelection(
+          baseOffset: u.start + shift, extentOffset: u.end + shift))
       .fold(0, (w, b) => w + b.right - b.left);
 
   bool _mayShareGlyph(UnitBox a, UnitBox b) {
@@ -1336,6 +1382,86 @@ class _Measure {
       }
     }
     return classes;
+  }
+}
+
+/// The words of a text that some [runs] of its letters are part of, set apart
+/// from the rest. A letter is as wide there as in the whole text, and a few
+/// words are laid out in a fraction of the time a paragraph takes.
+class _Sample {
+  _Sample(_Measure of, List<(int, int)> runs) {
+    final text = of.text;
+    final words = <(int, int)>[];
+    for (final (from, to) in runs) {
+      var start = of.units[from].start;
+      if (words.isEmpty || start >= words.last.$2) {
+        while (start > 0 && !_Measure._isSpace(text[start - 1])) {
+          start--;
+        }
+        var end = of.units[to].end;
+        while (end < text.length && !_Measure._isSpace(text[end])) {
+          end++;
+        }
+        if (end < text.length) end++; // the space that keeps it to itself
+        words.add((start, end));
+        length += end - start;
+      }
+      this.runs.add((from, to, length - words.last.$2));
+    }
+    span = _cut(of.painter.text!, words);
+    _set = of.shaped._lay(span, free: true);
+  }
+
+  late final InlineSpan span;
+  late final TextPainter _set;
+
+  /// How many code units it has.
+  int length = 0;
+
+  /// How wide [unit] is, its text standing [shift] code units further on in
+  /// [span]. Measured here and not in the text itself, where an ellipsis may
+  /// be counted into it, or the end of a line come after it.
+  double widthOf(UnitBox unit, int shift) =>
+      _Measure._widthOf(unit, _set, shift);
+
+  void dispose() => _set.dispose();
+
+  /// The runs, as first and last unit, and how far on in [span] than in the
+  /// whole text they stand.
+  final List<(int, int, int)> runs = [];
+
+  /// [span] with only the code units in [ranges], which are in order and
+  /// apart, in the styles they have.
+  static InlineSpan _cut(InlineSpan span, List<(int, int)> ranges) {
+    var offset = 0;
+    var next = 0; // the first range that does not end before [offset]
+    InlineSpan walk(InlineSpan s) {
+      if (s is! TextSpan) {
+        offset += 1;
+        return const TextSpan();
+      }
+      final t = s.text ?? '';
+      final start = offset;
+      final end = offset += t.length;
+      final kept = StringBuffer();
+      while (next < ranges.length && ranges[next].$1 < end) {
+        final (from, to) = ranges[next];
+        kept.write(t.substring(
+            math.max(from, start) - start, math.min(to, end) - start));
+        if (to > end) break; // it goes on in the next span
+        next++;
+      }
+      return TextSpan(
+        text: kept.toString(),
+        style: s.style,
+        locale: s.locale,
+        children: [
+          for (final c in s.children ?? const <InlineSpan>[]) walk(c),
+        ],
+      );
+    }
+
+    return walk(span);
   }
 }
 

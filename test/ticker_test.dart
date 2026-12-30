@@ -1,5 +1,7 @@
 // TickerText: the same turn at every frame rate, and nothing lost when it is
 // restyled on the way.
+import 'dart:ui' as ui;
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kinetic_text/kinetic_text.dart';
@@ -11,6 +13,27 @@ class _On extends Fake implements PaintingContext {
   _On(this.canvas);
   @override
   final Canvas canvas;
+}
+
+/// Remembers how wide each glyph drawn is, where it is and how opaque.
+class _Glyphs extends CountingCanvas {
+  final List<(double width, double x, double alpha)> drawn = [];
+  final List<double> _alphas = [1];
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    final args = invocation.positionalArguments;
+    switch (invocation.memberName) {
+      case #saveLayer:
+        _alphas.add((args[1] as Paint).color.a);
+      case #restore:
+        _alphas.removeLast();
+      case #drawParagraph:
+        final width = (args[0] as ui.Paragraph).maxIntrinsicWidth;
+        drawn.add((width, (args[1] as Offset).dx, _alphas.last));
+    }
+    return super.noSuchMethod(invocation);
+  }
 }
 
 void main() {
@@ -125,6 +148,60 @@ void main() {
       }
     }
   }, skip: !haveLeraw);
+
+  testWidgets('what it drops fades out where it stands', (tester) async {
+    // One that had only begun to fade in is gone before those beyond it, and
+    // they used to close up on it.
+    for (final (from, to, then) in [
+      ('99%', 'N/A', '5'),
+      ('1,250', 'Free', '9'),
+    ]) {
+      for (final anchor in TickerAnchor.values) {
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester.pumpWidget(ticker(from, anchor: anchor));
+        await tester.pumpWidget(ticker(to, anchor: anchor));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pumpWidget(ticker(then, anchor: anchor));
+        List<(double, double, double)>? last;
+        for (var ms = 0; ms < 200; ms += 4) {
+          final canvas = _Glyphs();
+          tester
+              .renderObject(find.byType(TickerText))
+              .paint(_On(canvas), Offset.zero);
+          final drawn = canvas.drawn;
+          for (var i = 0; i < drawn.length; i++) {
+            if (last?.length != drawn.length) break;
+            final (width, x, alpha) = drawn[i];
+            if (width != last![i].$1 || alpha < 0.3) continue;
+            expect(x, closeTo(last[i].$2, 4),
+                reason: '$from, $to, $then from the ${anchor.name}: a glyph '
+                    'still there, within 4 ms, at $ms ms');
+          }
+          last = drawn;
+          await tester.pump(const Duration(milliseconds: 4));
+        }
+        await tester.pumpAndSettle();
+      }
+    }
+  });
+
+  testWidgets('its width eases in an IntrinsicWidth too', (tester) async {
+    Widget wrapped(String text) =>
+        page(IntrinsicWidth(child: TickerText(text)));
+    await tester.pumpWidget(wrapped('1'));
+    final narrow = widthOf(tester);
+    await tester.pumpWidget(wrapped('1,000,000'));
+    await tester.pump();
+    final widths = <double>[widthOf(tester)];
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      widths.add(widthOf(tester));
+    }
+    expect(widths.first, closeTo(narrow, 1));
+    expect(widths.toSet().length, 21, reason: 'wider with every frame');
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('a new line height is laid out, though no wider', (tester) async {
     Widget figure(String text, double height) => page(Row(

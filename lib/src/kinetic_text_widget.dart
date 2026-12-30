@@ -8,6 +8,7 @@ import 'effect.dart';
 import 'frame.dart';
 import 'loop_clock.dart';
 import 'painter.dart';
+import 'reduced_motion.dart';
 import 'shape_spec.dart';
 import 'shaped_text.dart';
 import 'system_fonts.dart';
@@ -115,7 +116,7 @@ class KineticController {
 /// tail and marks of a Kurdish `ڕ`, an italic overhang — and leaves nothing
 /// of itself behind (see [ShapedText]).
 ///
-/// Reduced motion (the platform flag, or [reduceMotion]) resolves every
+/// Reduced motion (the platform's setting, or [reduceMotion]) resolves every
 /// one-shot to its end state, stops every loop, and keeps every fill, marker
 /// and underline that is not motion.
 class KineticText extends StatefulWidget {
@@ -253,7 +254,8 @@ class KineticText extends StatefulWidget {
   /// A change replays the one-shot effects.
   final Object? replayKey;
 
-  /// Null reads the platform "disable animations" flag.
+  /// Null follows the platform: Android's "Remove animations", iOS's "Reduce
+  /// Motion".
   final bool? reduceMotion;
 
   /// Null speaks the plain text.
@@ -285,7 +287,7 @@ class KineticText extends StatefulWidget {
 }
 
 class _KineticTextState extends State<KineticText>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _progress;
   late final LoopClock _clock = LoopClock(this, (time) {
     var next = double.infinity;
@@ -305,8 +307,12 @@ class _KineticTextState extends State<KineticText>
   /// Armed while the autoplay waits for its [KineticText.delay].
   Timer? _delay;
 
-  /// Armed while a run that is not played — motion is reduced, or it takes no
-  /// time — has yet to be reported.
+  /// What is left of a run that is not shown — motion is reduced, or it takes
+  /// no time. The text is at its end already, and the end is still reported
+  /// when it would have come.
+  Duration? _silent;
+
+  /// Armed while the silent run goes on; not while it is stopped.
   Timer? _report;
 
   /// Where a run that nothing read was let go of, and at which frame.
@@ -324,6 +330,7 @@ class _KineticTextState extends State<KineticText>
       ..addStatusListener(_onStatus)
       ..addListener(_onProgress);
     widget.controller?._state = this;
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
@@ -334,22 +341,32 @@ class _KineticTextState extends State<KineticText>
     _syncClock();
   }
 
+  @override
+  void didChangeAccessibilityFeatures() => setState(() {
+        _readMotionSetting();
+        _syncClock();
+      });
+
   void _readMotionSetting() {
-    final reduced = widget.reduceMotion ??
-        MediaQuery.maybeDisableAnimationsOf(context) ??
-        false;
+    final reduced = reducesMotion(context, widget.reduceMotion);
     if (reduced == _reduced) return;
     _reduced = reduced;
-    if (!reduced) return;
-    // Whatever was playing, or about to, is at its end.
-    final left = _delay != null
-        ? widget.duration
-        : _progress.status == AnimationStatus.forward
-            ? widget.duration * (1 - _progress.value)
-            : null;
-    _halt();
-    _arrive();
-    if (left != null) _reportIn(left);
+    if (_delay != null) {
+      // Its time comes all the same, and then it plays, or is reported.
+      reduced ? _arrive() : _progress.value = 0;
+      return;
+    }
+    if (!reduced) return; // a silent run stays one
+    _unread = null;
+    if (_progress.status == AnimationStatus.forward) {
+      // Playing, or stopped on the way: the rest of it is not shown.
+      final playing = _progress.isAnimating;
+      _silent = widget.duration * (1 - _progress.value);
+      _arrive();
+      if (playing) _goOn();
+    } else if (_progress.status == AnimationStatus.reverse) {
+      _progress.value = 0;
+    }
   }
 
   /// Play once, on mount.
@@ -357,14 +374,12 @@ class _KineticTextState extends State<KineticText>
     if (_autoplayed) return;
     _autoplayed = true;
     if (!widget.autoplay || widget.progress != null) return;
-    if (_reduced) {
-      _arrive();
-      _reportIn(widget.delay + widget.duration);
-    } else if (widget.delay == Duration.zero) {
+    if (widget.delay == Duration.zero) {
       _play(from: 0);
-    } else {
-      _delay = Timer(widget.delay, () => _play(from: 0));
+      return;
     }
+    if (_reduced) _arrive();
+    _delay = Timer(widget.delay, () => _play(from: 0));
   }
 
   @override
@@ -387,16 +402,22 @@ class _KineticTextState extends State<KineticText>
     _syncClock();
   }
 
+  /// Play [from] there, or on from where it is.
   TickerFuture _play({double? from}) {
+    if (from == null && _silent != null) {
+      _goOn();
+      return TickerFuture.complete();
+    }
+    final unplayed = from != null || _delay != null || _progress.value < 1;
     _halt();
     if (!_reduced && widget.duration > Duration.zero) {
       return _progress.forward(from: from);
     }
-    // There, without having been on the way. Reported from the event loop: a
-    // run may start in the middle of a build, or again from its own onEnd.
-    final runs = from != null || _progress.value < 1;
     _arrive();
-    if (runs) _reportIn(widget.duration);
+    if (unplayed) {
+      _silent = widget.duration;
+      _goOn();
+    }
     return TickerFuture.complete();
   }
 
@@ -408,14 +429,18 @@ class _KineticTextState extends State<KineticText>
   }
 
   void _stop() {
+    // Whoever plays it on, or finishes it, still hears of its end.
+    final left =
+        _silent ?? (_reduced && _delay != null ? widget.duration : null);
     _halt();
+    _silent = left;
     _progress.stop();
   }
 
   void _finish() {
-    final unreported = _report != null;
+    final unreported = _silent != null || _delay != null || _progress.value < 1;
     _halt();
-    _progress.value = 1;
+    _arrive();
     if (unreported) widget.onEnd?.call();
   }
 
@@ -430,13 +455,17 @@ class _KineticTextState extends State<KineticText>
     _delay = null;
     _report?.cancel();
     _report = null;
+    _silent = null;
     _unread = null;
   }
 
-  void _reportIn(Duration time) {
-    if (widget.onEnd == null) return;
-    _report = Timer(time, () {
+  /// Let the silent run go on to its end. Reported from the event loop: a run
+  /// may start in the middle of a build, or again from its own onEnd.
+  void _goOn() {
+    if (_report != null || widget.onEnd == null) return;
+    _report = Timer(_silent!, () {
       _report = null;
+      _silent = null;
       widget.onEnd?.call();
     });
   }
@@ -495,6 +524,7 @@ class _KineticTextState extends State<KineticText>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _halt();
     widget.controller?._detach(this);
     _clock.dispose();
@@ -579,8 +609,8 @@ class _KineticTextState extends State<KineticText>
 
 /// What the render object tells its state about the last frame it painted.
 class _FrameReads {
-  /// Whether the frame depended on the one-shot progress; null before there
-  /// was one, and after the effects changed.
+  /// Whether the frame depended on the one-shot progress; null while that is
+  /// not known, before the first frame and after the effects changed.
   bool? progress;
 }
 
@@ -931,7 +961,13 @@ class _RenderKineticText extends RenderBox
         poses: _poses,
       );
       paintFrame(canvas, frame, origin: offset);
-      _reads.progress = frame.readsProgress;
+      // An effect without a letter to act on, all of them past an ellipsis,
+      // has not had its say.
+      _reads.progress = frame.readsProgress
+          ? true
+          : effects.any((e) => e.$2.isEmpty)
+              ? null
+              : false;
     }
     if (clip) canvas.restore();
   }

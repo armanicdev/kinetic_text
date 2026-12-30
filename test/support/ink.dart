@@ -96,6 +96,28 @@ class Pixels {
     return worst;
   }
 
+  /// How dark it is on a white page, in fully black pixels.
+  double get darkness {
+    var sum = 0;
+    for (var i = 0; i < bytes.length; i += 4) {
+      sum += bytes[i + 3] - bytes[i + 1];
+    }
+    return sum / 255;
+  }
+
+  /// The longest stretch of red in any row, in logical pixels.
+  double get redWidth {
+    var longest = 0;
+    var run = 0;
+    for (var i = 0; i < bytes.length; i += 4) {
+      if (i ~/ 4 % width == 0) run = 0;
+      final red = bytes[i] > 100 && bytes[i + 1] < 60 && bytes[i + 3] > 100;
+      run = red ? run + 1 : 0;
+      if (run > longest) longest = run;
+    }
+    return longest / 2;
+  }
+
   /// The first and the last column with ink in it, in logical pixels.
   (double, double) get inkSpan {
     var first = width;

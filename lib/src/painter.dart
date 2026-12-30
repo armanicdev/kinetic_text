@@ -42,32 +42,14 @@ void paintFrame(Canvas canvas, TextFrame frame, {Offset origin = Offset.zero}) {
     canvas.save();
     canvas.translate(origin.dx, origin.dy);
   }
-  // The frame is composed: every reading of it below — the glyphs, the halo a
-  // glow draws of the same glyphs — shares one plan.
-  final outer = _shared;
-  _shared = _Plan(frame);
-  try {
-    for (final d in frame.behind) {
-      d(canvas, frame);
-    }
-    paintGlyphs(canvas, frame);
-    for (final d in frame.over) {
-      d(canvas, frame);
-    }
-  } finally {
-    _shared = outer;
+  for (final d in frame.behind) {
+    d(canvas, frame);
+  }
+  paintGlyphs(canvas, frame);
+  for (final d in frame.over) {
+    d(canvas, frame);
   }
   if (origin != Offset.zero) canvas.restore();
-}
-
-/// The plan of the frame [paintFrame] is painting right now, if any.
-_Plan? _shared;
-
-_Plan _planOf(TextFrame frame) {
-  final shared = _shared;
-  return shared != null && identical(shared.frame, frame)
-      ? shared
-      : _Plan(frame);
 }
 
 /// The glyphs of [frame], every unit whole.
@@ -93,7 +75,7 @@ _Plan _planOf(TextFrame frame) {
 /// slight grow would step. Settled text is crisp vector text.
 void paintGlyphs(Canvas canvas, TextFrame frame,
     {Offset origin = Offset.zero}) {
-  final plan = _planOf(frame);
+  final plan = _Plan(frame);
   if (plan.atRest) {
     frame.shaped.painter.paint(canvas, origin);
     return;
@@ -104,6 +86,19 @@ void paintGlyphs(Canvas canvas, TextFrame frame,
   }
   _paintPlan(canvas, plan);
   if (origin != Offset.zero) canvas.restore();
+}
+
+/// [paintGlyphs] without the underlines and backgrounds of the text, for a
+/// host that draws those itself. Hidden from the package's exports.
+void paintLetters(Canvas canvas, TextFrame frame, Offset origin) {
+  if (!frame.shaped.hasDecorations) {
+    paintGlyphs(canvas, frame, origin: origin);
+    return;
+  }
+  canvas.save();
+  canvas.translate(origin.dx, origin.dy);
+  _paintPlan(canvas, _Plan(frame), bare: true);
+  canvas.restore();
 }
 
 /// The glyphs of [frame] for the units of [only] alone, posed and inked as in
@@ -123,7 +118,7 @@ void paintGlyphsOf(
   for (final u in only) {
     if (u >= 0 && u < marked.length) marked[u] = 1;
   }
-  _paintPlan(canvas, _planOf(frame), only: marked, soft: soft);
+  _paintPlan(canvas, _Plan(frame), only: marked, soft: soft);
 }
 
 /// Who draws what in one frame.
@@ -297,17 +292,20 @@ void _paintPlan(
   _Plan plan, {
   Uint8List? only,
   bool soft = false,
+  bool bare = false,
 }) {
+  final shaped = plan.shaped;
   if (plan.special.isEmpty) {
     // Nothing moves and nothing is recoloured.
-    if (only == null) {
-      plan.shaped.painter.paint(canvas, Offset.zero);
+    if (only != null) {
+      shaped.paintUnits(canvas, _marked(only));
+    } else if (bare) {
+      shaped.paintBare(canvas, null);
     } else {
-      plan.shaped.paintUnits(canvas, _marked(only));
+      shaped.painter.paint(canvas, Offset.zero);
     }
     return;
   }
-  final shaped = plan.shaped;
 
   // 1. The text at rest, with the passes that cover all of it. Nothing to
   // draw, no layer: early in a reveal every letter is on its way.
@@ -318,15 +316,17 @@ void _paintPlan(
             if (!plan.special[u]) u,
         ];
   if (still == null
-      ? plan.resting > 0 || shaped.hasDecorations
+      ? plan.resting > 0 || (shaped.hasDecorations && !bare)
       : still.isNotEmpty) {
     final passes = plan.sets.first;
     final cover = shaped.paintBounds;
     if (passes.isNotEmpty) canvas.saveLayer(cover, Paint());
-    if (still == null) {
-      shaped.paintExcept(canvas, plan.special);
-    } else {
+    if (still != null) {
       shaped.paintUnits(canvas, still);
+    } else if (bare) {
+      shaped.paintBare(canvas, plan.special);
+    } else {
+      shaped.paintExcept(canvas, plan.special);
     }
     if (passes.isNotEmpty) {
       plan.applyPasses(canvas, passes, cover, Offset.zero & shaped.size);

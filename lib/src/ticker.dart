@@ -9,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'drum.dart';
 import 'internal.dart';
 import 'morph.dart' show MorphStyle, TextMorph;
+import 'reduced_motion.dart';
 import 'shaped_text.dart';
 import 'system_fonts.dart';
 
@@ -112,7 +113,8 @@ class TickerText extends StatefulWidget {
   /// its speed. Settled glyphs are always crisp.
   final bool motionBlur;
 
-  /// Null reads the platform "disable animations" flag.
+  /// Null follows the platform: Android's "Remove animations", iOS's "Reduce
+  /// Motion".
   final bool? reduceMotion;
 
   /// Null speaks the current [text].
@@ -242,7 +244,10 @@ class _Spring {
 }
 
 class _TickerTextState extends State<TickerText>
-    with SingleTickerProviderStateMixin, SystemFontsMixin {
+    with
+        SingleTickerProviderStateMixin,
+        SystemFontsMixin,
+        WidgetsBindingObserver {
   final _TickerModel _model = _TickerModel();
   late final Ticker _ticker;
   Duration _last = Duration.zero;
@@ -265,6 +270,7 @@ class _TickerTextState extends State<TickerText>
     super.initState();
     // Eager: a lazy ticker that never rolls would first-construct in dispose.
     _ticker = createTicker(_onTick);
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
@@ -274,10 +280,11 @@ class _TickerTextState extends State<TickerText>
     _readMotionSetting();
   }
 
+  @override
+  void didChangeAccessibilityFeatures() => setState(_readMotionSetting);
+
   void _readMotionSetting() {
-    _reduced = widget.reduceMotion ??
-        MediaQuery.maybeDisableAnimationsOf(context) ??
-        false;
+    _reduced = reducesMotion(context, widget.reduceMotion);
     if (_reduced) _settleNow();
   }
 
@@ -337,6 +344,7 @@ class _TickerTextState extends State<TickerText>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
     _model.dispose();
     super.dispose();
@@ -483,8 +491,17 @@ class _TickerTextState extends State<TickerText>
       return width + (to - width) * fade;
     }
 
-    _model.slots.removeWhere((_, s) => !advance(s));
     _model.leaving.removeWhere((e) => !advance(e.$2));
+    // One that has faded away holds its place for those beyond it, until they
+    // are gone too.
+    var last = -1;
+    for (final (q, _) in _model.leaving) {
+      last = math.max(last, q);
+    }
+    for (final MapEntry(key: q, value: s) in _model.slots.entries) {
+      if (advance(s)) last = math.max(last, q);
+    }
+    _model.slots.removeWhere((q, _) => q > last);
     // The slots at the pace of the whole: every one of them stays where it is
     // when the text changes, and glides from there.
     for (final s in _model.slots.values) {
@@ -740,10 +757,10 @@ class _RenderTickerText extends RenderBox {
   Size get _contentSize => Size(_model.width, _model.height);
 
   @override
-  double computeMinIntrinsicWidth(double height) => _model.widthTo;
+  double computeMinIntrinsicWidth(double height) => _model.width;
 
   @override
-  double computeMaxIntrinsicWidth(double height) => _model.widthTo;
+  double computeMaxIntrinsicWidth(double height) => _model.width;
 
   @override
   double computeMinIntrinsicHeight(double width) => _model.height;
