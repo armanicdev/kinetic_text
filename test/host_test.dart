@@ -46,6 +46,34 @@ void main() {
       expect(controller.isAttached, isTrue);
       await tester.pumpAndSettle();
     });
+
+    testWidgets('has its way with a label still waiting for its delay',
+        (tester) async {
+      var ends = 0;
+      for (final (name, act, at, reported) in [
+        ('play', (KineticController c) => c.play(), 1.0, 1),
+        ('stop', (KineticController c) => c.stop(), 0.0, 0),
+        ('finish', (KineticController c) => c.finish(), 1.0, 1),
+        ('reset', (KineticController c) => c.reset(), 0.0, 0),
+      ]) {
+        ends = 0;
+        final controller = KineticController();
+        await tester.pumpWidget(page(KineticText('abc',
+            controller: controller,
+            delay: quick * 5,
+            duration: quick,
+            onEnd: () => ends++,
+            effects: const [Rise()])));
+        await tester.pump(quick);
+        act(controller);
+        for (var i = 0; i < 9; i++) {
+          await tester.pump(quick); // past the delay, and a run after it
+        }
+        expect(controller.progress!.value, at, reason: name);
+        expect(ends, reported, reason: '$name: played once at most');
+        await tester.pumpWidget(page(const SizedBox()));
+      }
+    });
   });
 
   group('onEnd', () {
@@ -81,7 +109,7 @@ void main() {
       }
     });
 
-    testWidgets('is called for every replay under reduced motion too',
+    testWidgets('comes when it would have, under reduced motion too',
         (tester) async {
       var ends = 0;
       final controller = KineticController();
@@ -89,24 +117,73 @@ void main() {
             KineticText('abc',
                 controller: controller,
                 replayKey: replay,
+                delay: quick,
+                duration: quick,
                 onEnd: () => ends++,
                 effects: const [Rise()]),
             reduce: true,
           );
+      Future<void> endsAfter(Duration time, int count) async {
+        await tester.pump(time * 0.9);
+        expect(ends, count - 1);
+        await tester.pump(time * 0.2);
+        expect(ends, count);
+      }
+
       await tester.pumpWidget(label(0));
-      expect(ends, 1);
-      // Whoever plays and then waits must not hear of the end first.
-      var waiting = false;
+      await endsAfter(quick * 2, 1);
       controller.replay();
-      waiting = ends == 1;
-      await tester.pump();
-      expect(waiting, isTrue);
-      expect(ends, 2);
+      await endsAfter(quick, 2);
       await tester.pumpWidget(label(1));
-      expect(ends, 3);
+      await endsAfter(quick, 3);
       controller.resume(); // already at its end: nothing to run
-      await tester.pump();
+      await tester.pump(quick * 3);
       expect(ends, 3);
+      controller.replay();
+      controller.finish(); // whoever cannot wait for it
+      expect(ends, 4);
+      controller.replay();
+      controller.stop();
+      await tester.pump(quick * 3);
+      expect(ends, 4);
+    });
+
+    testWidgets('may play the label again, at the same pace without motion',
+        (tester) async {
+      // Reported the moment it was asked for, the end of one run started the
+      // next: a label on repeat never let go of the event loop, and a headline
+      // went through a phrase every frame.
+      for (final reduce in [false, true]) {
+        var ends = 0;
+        final controller = KineticController();
+        await tester.pumpWidget(page(
+          KineticText('abc',
+              controller: controller,
+              duration: quick,
+              effects: const [Rise()], onEnd: () {
+            if (++ends < 99) controller.replay();
+          }),
+          reduce: reduce,
+        ));
+        for (var i = 0; i < 100; i++) {
+          await tester.pump(quick * 0.1);
+        }
+        expect(ends, inInclusiveRange(8, 10), reason: 'reduced: $reduce');
+        await tester.pumpWidget(page(const SizedBox()));
+      }
+    });
+
+    testWidgets('may rebuild its screen when the run takes no time',
+        (tester) async {
+      var ends = 0;
+      await tester.pumpWidget(page(Rebuilder((rebuild) => KineticText('abc',
+              duration: Duration.zero, effects: const [Rise()], onEnd: () {
+            ends++;
+            rebuild();
+          }))));
+      await tester.pump(Duration.zero);
+      expect(tester.takeException(), isNull);
+      expect(ends, 1);
     });
 
     testWidgets('is called once when motion is reduced half-way',
@@ -146,6 +223,39 @@ void main() {
     expect(tester.binding.transientCallbackCount, greaterThan(0));
     await tester.pumpWidget(page(const SizedBox()));
   });
+
+  testWidgets('what comes a frame after the label still plays', (tester) async {
+    // A text on its way, an effect chosen by a first frame: nothing on the
+    // screen read the run until then, and it must not be over for that.
+    final key = GlobalKey();
+    Widget label(String text, List<TextEffect> effects) => page(RepaintBoundary(
+        key: key,
+        child: KineticText(text,
+            duration: const Duration(seconds: 1), effects: effects)));
+    for (final (name, before, after) in [
+      ('text', label('', const [Typewriter()]), const [Typewriter()]),
+      ('effect', label('Loaded', const []), const [Rise()]),
+    ]) {
+      await tester.pumpWidget(page(const SizedBox()));
+      await tester.pumpWidget(before);
+      await tester.pump(quick * 0.16);
+      await tester.pumpWidget(label('Loaded', after));
+      await tester.pump(quick * 3);
+      final playing = (await shoot(tester, key)).ink;
+      await tester.pumpAndSettle();
+      final played = (await shoot(tester, key)).ink;
+      expect(playing, lessThan(played * 0.7), reason: 'the $name');
+    }
+    // Long after, there is nothing left to join.
+    await tester.pumpWidget(page(const SizedBox()));
+    await tester.pumpWidget(label('Loaded', const []));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    final still = (await shoot(tester, key)).ink;
+    await tester.pumpWidget(label('Loaded', const [Rise()]));
+    expect((await shoot(tester, key)).ink, still);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+  }, skip: !haveLeraw);
 
   group('the text is not shaped again', () {
     testWidgets('for a new colour, and is painted in it', (tester) async {
@@ -264,6 +374,32 @@ void main() {
     expect(tester.getSize(find.byType(TickerText)).width, closeTo(width, 6));
   }, skip: !haveLeraw);
 
+  testWidgets('Scramble sets its letters in a font that arrives late too',
+      (tester) async {
+    final key = GlobalKey();
+    Widget label(String family, int replay) => page(RepaintBoundary(
+        key: key,
+        child: KineticText('WWWW',
+            replayKey: replay,
+            style: TextStyle(fontFamily: family, fontSize: 30),
+            effects: const [Scramble(glyphs: 'Q')])));
+    Future<int> inkOf(String family, int replay) async {
+      await tester.pumpWidget(label(family, replay));
+      await tester.pump(quick);
+      final ink = (await shoot(tester, key)).ink;
+      await tester.pumpAndSettle();
+      return ink;
+    }
+
+    final standIn = await inkOf('LateToo', 0);
+    await tester.runAsync(() => loadLeraw(as: 'LateToo'));
+    await tester.pumpAndSettle();
+    final late = await inkOf('LateToo', 1);
+    expect(late, isNot(closeTo(standIn, standIn * 0.2)));
+    await tester.pumpWidget(page(const SizedBox()));
+    expect(late, closeTo(await inkOf('Leraw', 0), late * 0.02));
+  }, skip: !haveLeraw);
+
   testWidgets('it wraps, or does not, as Text does', (tester) async {
     const text = 'several words in a narrow box\nand a second line';
     Widget box(Widget child, {bool wrap = true}) => page(DefaultTextStyle(
@@ -280,6 +416,31 @@ void main() {
           .pumpWidget(box(KineticText(text, softWrap: wrap), wrap: !wrap));
       expect(tester.getSize(find.byType(KineticText)), plain,
           reason: 'its own softWrap $wrap');
+    }
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('it takes the same hints from around it as Text', (tester) async {
+    const text = 'several words in a narrow box';
+    for (final (name, style, height) in [
+      ('cut', const TextStyle(overflow: TextOverflow.ellipsis), null),
+      (
+        'tight',
+        const TextStyle(height: 2),
+        const TextHeightBehavior(
+            applyHeightToFirstAscent: false, applyHeightToLastDescent: false),
+      ),
+    ]) {
+      Widget box(Widget child) => page(SizedBox(
+          width: 110,
+          child: height == null
+              ? child
+              : DefaultTextHeightBehavior(
+                  textHeightBehavior: height, child: child)));
+      await tester.pumpWidget(box(Text(text, style: style)));
+      final plain = tester.getSize(find.byType(Text));
+      await tester.pumpWidget(box(KineticText(text, style: style)));
+      expect(tester.getSize(find.byType(KineticText)), plain, reason: name);
     }
     await tester.pumpAndSettle();
   });
@@ -332,27 +493,13 @@ void main() {
         time: 0,
         poses: List.generate(4, (_) => UnitPose()));
     const Scramble(glyphs: 'M').apply(frame, const UnitSlice([0, 1, 2, 3]));
-    final drawn = <double>[];
-    final canvas = _ParagraphHeights(drawn);
+    final canvas = CountingCanvas();
     for (final decor in frame.over) {
       decor(canvas, frame);
     }
+    final drawn = canvas.paragraphs;
     expect(drawn.length, 4);
-    expect(drawn[2], closeTo(drawn[0] * 60 / 26, 1));
+    expect(drawn[2].height, closeTo(drawn[0].height * 60 / 26, 1));
     s.dispose();
   });
-}
-
-class _ParagraphHeights extends CountingCanvas {
-  _ParagraphHeights(this.heights);
-  final List<double> heights;
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) {
-    if (invocation.memberName == #drawParagraph) {
-      final dynamic paragraph = invocation.positionalArguments.first;
-      heights.add(paragraph.height as double);
-    }
-    return super.noSuchMethod(invocation);
-  }
 }

@@ -32,3 +32,18 @@ mixin SystemFontsMixin<T extends StatefulWidget> on State<T> {
     super.dispose();
   }
 }
+
+/// How many times fonts have arrived since the first label was shown: for what
+/// outlives any one widget, and was measured in the fonts there were.
+abstract final class FontArrivals {
+  /// The count so far.
+  static int count = 0;
+  static bool _counting = false;
+
+  /// Count from now on, whatever is on the screen.
+  static void keepCount() {
+    if (_counting) return;
+    _counting = true;
+    PaintingBinding.instance.systemFonts.addListener(() => count++);
+  }
+}

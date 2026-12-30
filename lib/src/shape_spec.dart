@@ -72,24 +72,24 @@ class ShapeSpec {
         textHeightBehavior: heightBehavior,
       );
 
-  /// Shape it.
+  /// Shape it, to be measured once something acts on its letters.
   ShapedText shape({double minWidth = 0, double maxWidth = double.infinity}) =>
-      ShapedText.shape(
-        span: span,
-        text: text,
-        direction: direction,
-        unit: unit,
-        scaler: scaler,
-        align: align,
-        maxLines: maxLines,
-        ellipsis: ellipsis,
-        minWidth: minWidth,
-        maxWidth: maxWidth,
-        strut: strut,
-        locale: locale,
-        textHeightBehavior: heightBehavior,
-        runRanges: runRanges,
-      );
+      ShapedTextInternals.lazily(() => ShapedText.shape(
+            span: span,
+            text: text,
+            direction: direction,
+            unit: unit,
+            scaler: scaler,
+            align: align,
+            maxLines: maxLines,
+            ellipsis: ellipsis,
+            minWidth: minWidth,
+            maxWidth: maxWidth,
+            strut: strut,
+            locale: locale,
+            textHeightBehavior: heightBehavior,
+            runRanges: runRanges,
+          ));
 
   /// How far this text is from [other]: the same, the same but for its paint
   /// (a colour animating through a theme change), or laid out differently.

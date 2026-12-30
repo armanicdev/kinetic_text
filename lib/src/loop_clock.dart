@@ -3,6 +3,15 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
+/// The stamp of the frame being made right now; null between frames.
+Duration? currentFrameStamp() {
+  final scheduler = SchedulerBinding.instance;
+  return switch (scheduler.schedulerPhase) {
+    SchedulerPhase.idle || SchedulerPhase.postFrameCallbacks => null,
+    _ => scheduler.currentFrameTimeStamp,
+  };
+}
+
 /// The clock every loop of one label reads, in seconds since it was first
 /// started. It ticks with the display while something moves, and lets go of
 /// the frame scheduler while nothing does: a shimmer resting between two
@@ -50,10 +59,7 @@ class LoopClock extends ChangeNotifier implements ValueListenable<double> {
     _base = _value;
     // Started while a frame is being built, it counts from that frame, like
     // any animation started there.
-    final scheduler = SchedulerBinding.instance;
-    final inFrame = scheduler.schedulerPhase != SchedulerPhase.idle &&
-        scheduler.schedulerPhase != SchedulerPhase.postFrameCallbacks;
-    _since = inFrame ? scheduler.currentFrameTimeStamp : null;
+    _since = currentFrameStamp();
     _wake();
   }
 
@@ -68,8 +74,16 @@ class LoopClock extends ChangeNotifier implements ValueListenable<double> {
   /// Something about what [nextChange] answers is different now: ask again.
   void refresh() {
     _until = double.negativeInfinity;
-    if (_running) _wake();
+    if (!_running) return;
+    // What comes in while the clock rests is painted before it ticks again:
+    // at the time it is, not the time the rest began.
+    final stamp = currentFrameStamp();
+    if (stamp != null && _since != null) _value = _timeAt(stamp);
+    _wake();
   }
+
+  double _timeAt(Duration stamp) =>
+      _base + (stamp - _since!).inMicroseconds / 1e6;
 
   void _wake() {
     _alarm?.cancel();
@@ -81,8 +95,8 @@ class LoopClock extends ChangeNotifier implements ValueListenable<double> {
     // The frame's own stamp, not the time since the ticker was started: a
     // ticker started again after a rest counts from zero.
     final stamp = SchedulerBinding.instance.currentFrameTimeStamp;
-    final since = _since ??= stamp;
-    final now = _base + (stamp - since).inMicroseconds / 1e6;
+    _since ??= stamp;
+    final now = _timeAt(stamp);
     if (now >= _until) {
       _value = now;
       final next = _nextChange(now);

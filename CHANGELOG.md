@@ -13,19 +13,20 @@ Measured in release builds, against 1.2.1:
   frame grew with the square of the text. The class twins are now recorded
   once and replayed: a frame of 25 moving letters takes a third of the UI
   thread's time, one of 165 letters about a tenth.
-- **Letters that move as one share one layer** — a word gliding, a cross-fade,
-  anything with `stagger: 0`: one layer a line instead of one a letter. A
-  `Glow` round moving letters no longer doubles their layers.
+- **Letters that travel or fade together share one layer** — a `Rise` with
+  `stagger: 0`, a cross-fade: one layer a line instead of one a letter.
+  Letters that grow, turn or take a tint of their own still have one each. A
+  `Glow` round letters that only move adds one layer, not one a letter.
 - **Loops rest.** A `Shimmer` or `Spotlight` between sweeps, a `Typewriter`
   cursor between blinks, a `Flicker` or `Sparkle` between glints let go of the
   frame clock until they next move: a blinking cursor draws four frames a
   second instead of sixty. A label with nothing to play is still at once.
 - **`TextMorph`** builds an exchange once instead of every frame, and shapes
   each text once: half the work on mount and on every change.
-- **Shaping** is about three times faster, and is skipped altogether for a new
-  colour (a theme fading from light to dark) and for a box that resizes
-  without moving a line break. Letters are only measured once something acts
-  on them.
+- **Shaping** is two to three times faster, and is skipped altogether for a
+  new colour (a theme fading from light to dark) and for a box that resizes
+  without moving a letter. Letters are only measured once something acts on
+  them.
 
 ### Fixed
 
@@ -47,18 +48,23 @@ What is drawn:
 
 `KineticText`, `TextMorph` and `TickerText`:
 
-- **A font that loads late** (`google_fonts`, a web font) is picked up. The
-  text used to stay in the stand-in font for good.
+- **A font that loads late** (`google_fonts`, a web font) is picked up, by the
+  stand-in letters of a `Scramble` too. The text used to stay in the fallback
+  font for good.
 - `reduceMotion` takes effect when it changes on a live widget.
 
 `KineticText`:
 
 - A `KineticController` survives a keyed replacement of its label. The new
   label attached it, then the old one's disposal silently detached it.
-- `onEnd` may call `setState` under reduced motion; it used to be called in
-  the middle of a build. It is now also called for a replay under reduced
-  motion, and no longer for a label with `autoplay: false` that never played.
-- The ambient `DefaultTextStyle.softWrap` is honoured.
+- A controller has its way with a label still waiting for its `delay`. Played
+  by hand, the label used to play again when the delay ran out.
+- `onEnd` may call `setState` under reduced motion and with a `duration` of
+  zero; it used to be called in the middle of a build. Under reduced motion it
+  is called when the run would have ended, for a replay too — and never for a
+  label with `autoplay: false` that did not play.
+- The ambient `DefaultTextStyle.softWrap` and `DefaultTextHeightBehavior`, and
+  a style's own `overflow`, are honoured as `Text` honours them.
 - `StaggerOrder.center` starts at once on an even number of units. Two words
   used to wait for more than half the run.
 
@@ -66,16 +72,29 @@ What is drawn:
 
 - **A new value mid-flight picks every letter up from where it is.** The value
   it interrupted used to jump into place first, and the box to its width.
-- It reports a text baseline, has the same height under reduced motion, starts
-  its `intro` from nothing on the first frame, and reads the bold-text setting
-  and the locale.
+- **Joined letters stay joined.** From گەشت to گەشتەکان the last letter of the
+  word opens up to join the next. It used to take its new form at once and
+  jump off, leaving a gap in the word; now the two forms are exchanged.
+- The value on its way out keeps its own look. One without a `style` took on
+  that of the value replacing it.
+- The box eases from one height to another; it used to stay as tall as the
+  taller of the two.
+- Under reduced motion it sits where it sits with motion: the same height, the
+  same `alignment`.
+- It reports a text baseline, starts its `intro` from nothing on the first
+  frame, and reads the bold-text setting and the locale.
 
 `TickerText`:
 
 - A turn is the same at every frame rate. The spring is solved rather than
   stepped, and the first frame counts for as long as it was.
-- A new colour mid-roll no longer snaps the width. It reads the bold-text
-  setting and the locale.
+- A digit with five steps to go turns the way the figure does: from 2 to 7 it
+  passes 3, 4, 5 and 6. It used to go down through 1, 0, 9 and 8.
+- A sign that a new digit pushes along — the `$` of $99 to $100 — fades out
+  where it stood. It used to vanish.
+- A new colour mid-roll no longer snaps the width, and a new line height is
+  laid out even where the figure is no wider for it.
+- It reads the bold-text setting and the locale.
 
 ### New
 
@@ -90,6 +109,10 @@ What is drawn:
   used to hang from the top of the row.
 - A text with ligatures has fewer units than it had, so its stagger is spread
   over fewer steps.
+- Under reduced motion `onEnd` comes after `delay` and `duration`, no longer
+  the moment the label is built. A test that counted on that has to wait.
+- An effect that `implements TextEffect` rather than extending it needs a
+  `nextChange`; `=> time` is always right.
 
 ## 1.2.1
 

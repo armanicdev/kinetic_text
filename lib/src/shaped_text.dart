@@ -159,8 +159,8 @@ class ShapedText {
     required this.unit,
     required this.direction,
     required this.runRanges,
-    required TextPainter Function(InlineSpan span) relayout,
-  })  : _relayout = relayout,
+    required _Lay lay,
+  })  : _lay = lay,
         _decorated = _isDecorated(painter.text!);
 
   /// Shape [span] between [minWidth] and [maxWidth] and index its units.
@@ -187,31 +187,41 @@ class ShapedText {
     List<(int, int)> runRanges = const [],
   }) {
     debugShapeCount++;
-    TextPainter relayout(InlineSpan s) => TextPainter(
+    TextPainter lay(InlineSpan s, {bool free = false}) => TextPainter(
           text: s,
           textDirection: direction,
           textScaler: scaler,
-          textAlign: align,
-          maxLines: maxLines,
-          ellipsis: ellipsis,
+          textAlign: free ? TextAlign.left : align,
+          maxLines: free ? null : maxLines,
+          ellipsis: free ? null : ellipsis,
           strutStyle: strut,
           locale: locale,
           textHeightBehavior: textHeightBehavior,
-        )..layout(minWidth: minWidth, maxWidth: maxWidth);
-    return ShapedText._(
-      painter: relayout(span),
+        )..layout(
+            minWidth: free ? 0 : minWidth,
+            maxWidth: free ? double.infinity : maxWidth,
+          );
+    final shaped = ShapedText._(
+      painter: lay(span),
       text: text,
       unit: unit,
       direction: direction,
       runRanges: List.unmodifiable(runRanges),
-      relayout: relayout,
+      lay: lay,
     );
+    if (!_measureWhenAsked) shaped.units;
+    return shaped;
   }
+
+  /// Set while one of this package's own widgets shapes a text: they measure
+  /// it only once something acts on its letters. Anyone else gets it measured,
+  /// and can go on reading it after [dispose].
+  static bool _measureWhenAsked = false;
 
   /// The one laid-out painter the resting text is drawn from.
   final TextPainter painter;
 
-  final TextPainter Function(InlineSpan span) _relayout;
+  final _Lay _lay;
 
   /// Whether any span carries a decoration or a background.
   bool _decorated;
@@ -407,12 +417,12 @@ class ShapedText {
     return stroke.twin ??= _layStroke(null, width, color);
   }
 
-  TextPainter _layTwin(int cls) => _relayout(
+  TextPainter _layTwin(int cls) => _lay(
         _Reink(codeClasses: _geometry.codeClasses, cls: cls, plain: _decorated)
             .span(painter.text!, _Ink.root),
       );
 
-  TextPainter _layStroke(int? cls, double width, Color? color) => _relayout(
+  TextPainter _layStroke(int? cls, double width, Color? color) => _lay(
         _Reink(
           codeClasses: cls == null ? null : _geometry.codeClasses,
           cls: cls ?? 0,
@@ -465,7 +475,7 @@ class ShapedText {
   /// letters is drawn once, exactly, and stays on the line.
   void _paintDecorations(Canvas canvas) {
     if (!_decorated) return;
-    canvas.drawPicture(_decorInk ??= _recordOnce(_relayout(
+    canvas.drawPicture(_decorInk ??= _recordOnce(_lay(
       _Reink(decorOnly: true).span(painter.text!, _Ink.root),
     )));
   }
@@ -647,6 +657,17 @@ class ShapedText {
 /// What this package's own widgets ask of a [ShapedText] and nobody else needs
 /// to. Hidden from the package's exports.
 extension ShapedTextInternals on ShapedText {
+  /// What [shape] makes, measured only once something asks for its units: a
+  /// text that just rests never pays for them.
+  static ShapedText lazily(ShapedText Function() shape) {
+    ShapedText._measureWhenAsked = true;
+    try {
+      return shape();
+    } finally {
+      ShapedText._measureWhenAsked = false;
+    }
+  }
+
   /// Whether an underline or a background is drawn apart from the letters.
   bool get hasDecorations => _decorated;
 
@@ -684,6 +705,10 @@ extension ShapedTextInternals on ShapedText {
     _dropInk();
   }
 }
+
+/// Lays a span out as the text it stands for was — or [free] of everything
+/// that wraps, cuts or aligns it, to see how wide its letters are by themselves.
+typedef _Lay = TextPainter Function(InlineSpan span, {bool free});
 
 /// One stroke's outlines: the whole text's twin if it was asked for by name,
 /// and a recording per class (null = the whole text).
@@ -783,8 +808,9 @@ class _Measure {
     // which the engine sets in the style of the last character it follows.
     final codeClasses = Int32List(text.length)..fillRange(0, text.length, -1);
     for (var i = 0; i < units.length; i++) {
+      final start = i == 0 ? 0 : units[i].start;
       final end = i + 1 < units.length ? units[i + 1].start : text.length;
-      codeClasses.fillRange(units[i].start, end, classes[i]);
+      codeClasses.fillRange(start, end, classes[i]);
     }
     return _Geometry(
       units: List.unmodifiable(units),
@@ -801,8 +827,8 @@ class _Measure {
         boxHeightStyle: ui.BoxHeightStyle.max,
       );
 
-  /// Add the unit `[start, end)`, or return false when it has no box: it is
-  /// past the last line shown, or it has no width.
+  /// Add the unit `[start, end)`, or return false when it has no box of its
+  /// own: it is past the last line shown, or it has no width.
   bool _add(int start, int end) {
     final boxes = _boxes(start, end);
     if (boxes.isEmpty) return false;
@@ -846,16 +872,39 @@ class _Measure {
     final truncated = painter.didExceedMaxLines;
     var offset = 0;
     var missing = 0;
+    // Where a letter without a box of its own began, until one with a box
+    // comes along. Some fonts set a letter with no width, on its neighbour;
+    // some engines box a cluster only as a whole. It moves with whatever has
+    // the box: no letter is without a unit.
+    int? open;
     for (final g in text.characters) {
       final start = offset;
       offset += g.length;
-      if (_isSpace(g)) continue;
-      if (_add(start, offset)) {
+      if (_isSpace(g)) {
+        open = null;
+        continue;
+      }
+      if (_add(open ?? start, offset)) {
+        open = null;
         missing = 0;
-      } else if (truncated && ++missing >= _patience) {
-        return;
+      } else if (truncated) {
+        if (++missing >= _patience) return;
+      } else if (!_extend(start, offset)) {
+        open ??= start;
       }
     }
+  }
+
+  /// Take `[start, end)` into the unit right before it; false when there is
+  /// none, or when it has no box even so.
+  bool _extend(int start, int end) {
+    if (units.isEmpty || units.last.end != start) return false;
+    final last = units.removeLast();
+    final held = pieces.remove(last.index);
+    if (_add(last.start, end)) return true;
+    units.add(last);
+    if (held != null) pieces[last.index] = held;
+    return false;
   }
 
   void _words() {
@@ -935,57 +984,44 @@ class _Measure {
   /// Graphemes the font set as ONE glyph (`ffi`, a lam-alef) are one unit:
   /// split, each would carry a slice of the others.
   ///
-  /// The engine does not say which graphemes share a glyph. It does share the
-  /// glyph's width out between them, evenly by their length in UTF-8 — so
-  /// neighbours with even shares are the suspects, and the proof is the same
-  /// text laid out with its ligatures turned off: letters that take another
-  /// width there were not themselves here. Most labels have no suspects, and
-  /// pay nothing.
+  /// The engine does not say which graphemes share a glyph, but it can be
+  /// asked ([_bySpacing], [_byTurningOff]). That takes another layout or two,
+  /// so it is only asked where it could be true. The parts of a glyph are
+  /// given even shares of its width, or boxes that overlap, and most labels
+  /// have no such neighbours.
   void _joinLigatures() {
-    if (units.length < 2) return;
-    final joined = Uint8List(units.length); // 1 = one glyph with the next unit
-    TextPainter? apart;
-    double? apartWidth(UnitBox u) {
-      final boxes = (apart ??=
-              shaped._relayout(_withoutLigatures(painter.text!)))
-          .getBoxesForSelection(
-        TextSelection(baseOffset: u.start, extentOffset: u.end),
-      );
-      if (boxes.isEmpty) return null;
-      return boxes.fold<double>(0, (w, b) => w + b.right - b.left);
-    }
-
-    bool changes(UnitBox u) {
-      final w = apartWidth(u);
-      return w != null && (w - u.rect.width).abs() > 0.01;
-    }
-
-    var any = false;
+    // Runs of neighbours that may share glyphs, as first and last unit.
+    final spaced = <(int, int)>[];
+    final cursive = <(int, int)>[];
     for (var i = 0; i + 1 < units.length; i++) {
-      final a = units[i];
-      final b = units[i + 1];
-      if (!_evenShares(a, b) || !changes(a) || !changes(b)) continue;
-      joined[i] = 1;
-      any = true;
+      final first = i;
+      while (i + 1 < units.length && _mayShareGlyph(units[i], units[i + 1])) {
+        i++;
+      }
+      if (i == first) continue;
+      final rtl = units[first].direction == TextDirection.rtl;
+      (rtl ? cursive : spaced).add((first, i));
     }
-    apart?.dispose();
-    if (!any) return;
+    if (spaced.isEmpty && cursive.isEmpty) return;
+    final set = shaped._lay(painter.text!, free: true);
+    final ends = <int, int>{}; // first unit of a glyph → its last
+    if (spaced.isNotEmpty) _bySpacing(spaced, set, ends);
+    if (cursive.isNotEmpty) _byTurningOff(cursive, set, ends);
+    set.dispose();
+    if (ends.isEmpty) return;
 
     final merged = <UnitBox>[];
-    var i = 0;
-    while (i < units.length) {
+    for (var i = 0; i < units.length; i++) {
       final first = units[i];
-      var last = first;
+      final last = ends[i] ?? i;
       var rect = first.rect;
-      while (joined[i] == 1) {
-        last = units[++i];
-        rect = rect.expandToInclude(last.rect);
+      while (i < last) {
+        rect = rect.expandToInclude(units[++i].rect);
       }
-      i++;
       merged.add(UnitBox(
         index: merged.length,
         start: first.start,
-        end: last.end,
+        end: units[last].end,
         rect: rect,
         line: first.line,
         direction: first.direction,
@@ -996,19 +1032,102 @@ class _Measure {
       ..addAll(merged);
   }
 
-  bool _evenShares(UnitBox a, UnitBox b) {
+  /// Letter spacing is added once to a glyph, and shared out between the
+  /// letters in it. Spaced one pixel further, a letter of its own grows by
+  /// one, the two of an `fi` by a half each, the three of an `ffi` by a third:
+  /// letters that make up one pixel between them are one glyph.
+  void _bySpacing(
+    List<(int, int)> runs,
+    TextPainter set,
+    Map<int, int> ends,
+  ) {
+    final spaced = shaped._lay(_spacedOut(painter.text!), free: true);
+    double part(int i) =>
+        (_widthOf(units[i], spaced) - _widthOf(units[i], set)).abs();
+    for (final (from, to) in runs) {
+      for (var i = from; i < to; i++) {
+        var last = i;
+        var sum = part(i);
+        for (var k = i; k < to && sum > 0.01 && sum < 0.99;) {
+          sum += part(++k);
+          if ((sum - 1).abs() < 0.01) last = k;
+        }
+        while (last < to && _overlap(units[last], units[last + 1])) {
+          last++;
+        }
+        if (last > i) ends[i] = last;
+        i = last;
+      }
+    }
+    spaced.dispose();
+  }
+
+  /// Letters that join are not to be spaced, and newer engines do not. But
+  /// with ligatures turned off for ONE letter its glyph falls apart: every
+  /// letter that was in it takes a width of its own, and no other changes.
+  /// Unless some letter changes with ligatures off for the whole text, there
+  /// are none, and that is the end of it.
+  void _byTurningOff(
+    List<(int, int)> runs,
+    TextPainter set,
+    Map<int, int> ends,
+  ) {
+    TextPainter without(List<(int, int)> ranges) =>
+        shaped._lay(_withoutLigatures(painter.text!, ranges), free: true);
+    bool changes(int i, TextPainter off) =>
+        (_widthOf(units[i], off) - _widthOf(units[i], set)).abs() > 0.01;
+
+    final all = without([(0, text.length)]);
+    var left = [
+      for (final (from, to) in runs)
+        if (Iterable<int>.generate(to - from + 1, (k) => from + k)
+            .any((i) => changes(i, all)))
+          (from, to),
+    ];
+    all.dispose();
+    // The first letter of every run at once, then the first past its glyph.
+    while (left.isNotEmpty) {
+      final off = without(
+          [for (final (from, _) in left) (units[from].start, units[from].end)]);
+      final rest = <(int, int)>[];
+      for (final (from, to) in left) {
+        var last = from;
+        while (last < to && changes(last + 1, off)) {
+          last++;
+        }
+        if (last > from) ends[from] = last;
+        if (last + 1 < to) rest.add((last + 1, to));
+      }
+      off.dispose();
+      left = rest;
+    }
+  }
+
+  static double _widthOf(UnitBox u, TextPainter painter) => painter
+      .getBoxesForSelection(
+          TextSelection(baseOffset: u.start, extentOffset: u.end))
+      .fold(0, (w, b) => w + b.right - b.left);
+
+  bool _mayShareGlyph(UnitBox a, UnitBox b) {
     if (a.end != b.start || a.line != b.line || a.direction != b.direction) {
       return false;
     }
     // Figures are never set as one glyph, and in most fonts are all as wide.
     if (_isFigure(a) && _isFigure(b)) return false;
-    final gap = a.direction == TextDirection.ltr
-        ? b.rect.left - a.rect.right
-        : a.rect.left - b.rect.right;
-    if (gap.abs() > 0.01) return false;
+    final gap = _gap(a, b);
+    if (gap.abs() > 0.01) return gap < 0;
+    // The shares go by length in UTF-8.
     final share = a.rect.width / _utf8Length(a.start, a.end);
     return (share * _utf8Length(b.start, b.end) - b.rect.width).abs() < 0.01;
   }
+
+  /// Letters of their own never overlap. The parts of a glyph do where one
+  /// carries a mark, or where an ellipsis follows and is counted into each.
+  static bool _overlap(UnitBox a, UnitBox b) => _gap(a, b) < -0.01;
+
+  static double _gap(UnitBox a, UnitBox b) => a.direction == TextDirection.ltr
+      ? b.rect.left - a.rect.right
+      : a.rect.left - b.rect.right;
 
   bool _isFigure(UnitBox u) {
     final c = text.codeUnitAt(u.start);
@@ -1023,26 +1142,19 @@ class _Measure {
     return n;
   }
 
-  static const List<ui.FontFeature> _ligaturesOff = [
-    ui.FontFeature.disable('liga'),
-    ui.FontFeature.disable('clig'),
-    ui.FontFeature.disable('rlig'),
-    ui.FontFeature.disable('dlig'),
-    ui.FontFeature.disable('hlig'),
-  ];
-
-  /// [span] with its ligatures turned off, whatever features its styles set.
-  static InlineSpan _withoutLigatures(InlineSpan span) {
+  /// [span] with a pixel more letter spacing — or less, where it has none:
+  /// the engine sets no ligatures in text that is spaced out, so spacing that
+  /// is not there must not appear.
+  static InlineSpan _spacedOut(InlineSpan span) {
     InlineSpan walk(InlineSpan s, {required bool root}) {
       if (s is! TextSpan) return s;
-      final style = s.style;
-      final own = style?.fontFeatures;
+      final own = s.style?.letterSpacing;
       return TextSpan(
         text: s.text,
         style: root || own != null
-            ? (style ?? const TextStyle())
-                .copyWith(fontFeatures: [...?own, ..._ligaturesOff])
-            : style,
+            ? (s.style ?? const TextStyle())
+                .copyWith(letterSpacing: (own ?? 0) + ((own ?? 0) > 0 ? 1 : -1))
+            : s.style,
         locale: s.locale,
         children: [
           for (final c in s.children ?? const <InlineSpan>[])
@@ -1052,6 +1164,55 @@ class _Measure {
     }
 
     return walk(span, root: true);
+  }
+
+  static const List<ui.FontFeature> _ligaturesOff = [
+    ui.FontFeature.disable('liga'),
+    ui.FontFeature.disable('clig'),
+    ui.FontFeature.disable('rlig'),
+    ui.FontFeature.disable('dlig'),
+    ui.FontFeature.disable('hlig'),
+  ];
+
+  /// [span] with ligatures turned off for the code units in [ranges] (in
+  /// order, not overlapping), whatever features its styles set.
+  static InlineSpan _withoutLigatures(
+    InlineSpan span,
+    List<(int, int)> ranges,
+  ) {
+    var offset = 0;
+    InlineSpan walk(InlineSpan s, List<ui.FontFeature> inherited) {
+      if (s is! TextSpan) {
+        offset += 1;
+        return s;
+      }
+      final features = s.style?.fontFeatures ?? inherited;
+      final off = TextStyle(fontFeatures: [...features, ..._ligaturesOff]);
+      final children = <InlineSpan>[];
+      final t = s.text ?? '';
+      final start = offset;
+      final end = offset += t.length;
+      var at = start;
+      void take(int to, TextStyle? style) {
+        if (to <= at) return;
+        children.add(
+            TextSpan(text: t.substring(at - start, to - start), style: style));
+        at = to;
+      }
+
+      for (final (from, to) in ranges) {
+        if (to <= at || from >= end) continue;
+        take(from, null);
+        take(math.min(to, end), off);
+      }
+      take(end, null);
+      for (final c in s.children ?? const <InlineSpan>[]) {
+        children.add(walk(c, features));
+      }
+      return TextSpan(style: s.style, locale: s.locale, children: children);
+    }
+
+    return walk(span, const []);
   }
 
   // --- the ellipsis ----------------------------------------------------------

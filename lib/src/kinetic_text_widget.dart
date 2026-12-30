@@ -10,6 +10,7 @@ import 'loop_clock.dart';
 import 'painter.dart';
 import 'shape_spec.dart';
 import 'shaped_text.dart';
+import 'system_fonts.dart';
 
 /// A piece of a [KineticText.rich] label: text, an optional style override,
 /// and effects that apply to THIS run's units only — a rainbow on one word, a
@@ -63,14 +64,14 @@ class KineticController {
   /// Run the reveal backwards from wherever it is.
   TickerFuture? reverse() => _state?._reverse();
 
-  /// Stop where it is.
-  void stop() => _state?._progress.stop();
+  /// Stop where it is. No [KineticText.onEnd] follows.
+  void stop() => _state?._stop();
 
   /// Jump to the resolved end state.
-  void finish() => _state?._progress.value = 1;
+  void finish() => _state?._finish();
 
   /// Jump to the unrevealed start state.
-  void reset() => _state?._progress.value = 0;
+  void reset() => _state?._reset();
 
   /// Let go of [state] — unless another widget has taken this controller over
   /// since. A keyed replacement mounts the new label before it disposes the
@@ -210,11 +211,12 @@ class KineticText extends StatefulWidget {
   /// its own line breaks. Null reads the ambient [DefaultTextStyle.softWrap].
   final bool? softWrap;
 
-  /// How overflowing text is handled. Null reads the ambient
-  /// [DefaultTextStyle.overflow]. [TextOverflow.ellipsis] ellipsizes the last
-  /// line; [TextOverflow.visible] never clips; anything else clips to the box
-  /// only when the text overflows it (an effect may still paint outside the
-  /// box while it moves). [TextOverflow.fade] is treated as clip.
+  /// How overflowing text is handled. Null reads the [style]'s own
+  /// [TextStyle.overflow], then the ambient [DefaultTextStyle.overflow].
+  /// [TextOverflow.ellipsis] ellipsizes the last line; [TextOverflow.visible]
+  /// never clips; anything else clips to the box only when the text overflows
+  /// it (an effect may still paint outside the box while it moves).
+  /// [TextOverflow.fade] is treated as clip.
   final TextOverflow? overflow;
 
   /// Null reads the ambient [Localizations] locale.
@@ -227,7 +229,8 @@ class KineticText extends StatefulWidget {
   /// of script — a Latin ↔ Arabic swap then never grows the box.
   final bool pinLineHeight;
 
-  /// Null reads the ambient [DefaultTextStyle.textHeightBehavior].
+  /// Null reads the ambient [DefaultTextStyle.textHeightBehavior], then the
+  /// ambient [DefaultTextHeightBehavior].
   final TextHeightBehavior? textHeightBehavior;
 
   /// Play the one-shot effects once on mount.
@@ -256,9 +259,10 @@ class KineticText extends StatefulWidget {
   /// Null speaks the plain text.
   final String? semanticsLabel;
 
-  /// Called when the one-shot run completes. Under reduced motion a run is
-  /// over as soon as it starts, and is reported all the same — just after the
-  /// frame, never during a build.
+  /// Called when the one-shot run completes. Under reduced motion the text is
+  /// at its end from the start, and the run is still reported when it would
+  /// have completed: whatever follows it — the next phrase, the next screen —
+  /// comes at the same pace, with time to read.
   final VoidCallback? onEnd;
 
   /// The plain text, whichever constructor was used.
@@ -295,9 +299,18 @@ class _KineticTextState extends State<KineticText>
 
   /// What the last frame painted was made of.
   final _FrameReads _reads = _FrameReads();
-  Timer? _delayTimer;
   bool _reduced = false;
   bool _autoplayed = false;
+
+  /// Armed while the autoplay waits for its [KineticText.delay].
+  Timer? _delay;
+
+  /// Armed while a run that is not played — motion is reduced, or it takes no
+  /// time — has yet to be reported.
+  Timer? _report;
+
+  /// Where a run that nothing read was let go of, and at which frame.
+  (double, Duration)? _unread;
 
   @override
   void initState() {
@@ -317,7 +330,7 @@ class _KineticTextState extends State<KineticText>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _readMotionSetting();
-    _scheduleAutoplay();
+    _autoplay();
     _syncClock();
   }
 
@@ -328,29 +341,30 @@ class _KineticTextState extends State<KineticText>
     if (reduced == _reduced) return;
     _reduced = reduced;
     if (!reduced) return;
-    // Whatever was playing, or about to, is over.
-    final interrupted = _progress.isAnimating || _delayTimer != null;
-    _cancelDelay();
-    _settle(1, ended: interrupted);
+    // Whatever was playing, or about to, is at its end.
+    final left = _delay != null
+        ? widget.duration
+        : _progress.status == AnimationStatus.forward
+            ? widget.duration * (1 - _progress.value)
+            : null;
+    _halt();
+    _arrive();
+    if (left != null) _reportIn(left);
   }
 
-  void _scheduleAutoplay() {
-    if (_autoplayed || !widget.autoplay || widget.progress != null) return;
+  /// Play once, on mount.
+  void _autoplay() {
+    if (_autoplayed) return;
     _autoplayed = true;
-    if (_reduced || widget.delay == Duration.zero) {
+    if (!widget.autoplay || widget.progress != null) return;
+    if (_reduced) {
+      _arrive();
+      _reportIn(widget.delay + widget.duration);
+    } else if (widget.delay == Duration.zero) {
       _play(from: 0);
     } else {
-      _progress.value = 0;
-      _delayTimer = Timer(widget.delay, () {
-        _delayTimer = null;
-        if (mounted) _play(from: 0);
-      });
+      _delay = Timer(widget.delay, () => _play(from: 0));
     }
-  }
-
-  void _cancelDelay() {
-    _delayTimer?.cancel();
-    _delayTimer = null;
   }
 
   @override
@@ -362,59 +376,111 @@ class _KineticTextState extends State<KineticText>
     }
     _progress.duration = widget.duration;
     _readMotionSetting();
+    final sameEffects = listEquals(old.effects, widget.effects) &&
+        listEquals(old.runs, widget.runs);
     if (widget.replayKey != old.replayKey && widget.progress == null) {
-      _cancelDelay();
       _play(from: 0);
+    } else if (!sameEffects || old.text != widget.text) {
+      _rejoin();
     }
-    if (!listEquals(old.effects, widget.effects) ||
-        !listEquals(old.runs, widget.runs)) {
-      _clock.refresh();
-    }
+    if (!sameEffects) _clock.refresh();
     _syncClock();
   }
 
   TickerFuture _play({double? from}) {
-    if (_reduced) {
-      return _settle(1, ended: from != null || _progress.value < 1);
+    _halt();
+    if (!_reduced && widget.duration > Duration.zero) {
+      return _progress.forward(from: from);
     }
-    return _progress.forward(from: from);
-  }
-
-  TickerFuture _reverse() {
-    if (_reduced) return _settle(0, ended: false);
-    return _progress.reverse();
-  }
-
-  /// Under reduced motion: be at [value], now. A run that [ended] this way is
-  /// reported like any other, a moment later — this may be a build, and the
-  /// callback may well rebuild something.
-  TickerFuture _settle(double value, {required bool ended}) {
-    _settling = true;
-    _progress.value = value;
-    _settling = false;
-    if (ended) {
-      scheduleMicrotask(() {
-        if (mounted) widget.onEnd?.call();
-      });
-    }
+    // There, without having been on the way. Reported from the event loop: a
+    // run may start in the middle of a build, or again from its own onEnd.
+    final runs = from != null || _progress.value < 1;
+    _arrive();
+    if (runs) _reportIn(widget.duration);
     return TickerFuture.complete();
   }
 
-  bool _settling = false;
+  TickerFuture _reverse() {
+    _halt();
+    if (!_reduced) return _progress.reverse();
+    _progress.value = 0;
+    return TickerFuture.complete();
+  }
+
+  void _stop() {
+    _halt();
+    _progress.stop();
+  }
+
+  void _finish() {
+    final unreported = _report != null;
+    _halt();
+    _progress.value = 1;
+    if (unreported) widget.onEnd?.call();
+  }
+
+  void _reset() {
+    _halt();
+    _progress.value = 0;
+  }
+
+  /// Nothing that was about to happen will.
+  void _halt() {
+    _delay?.cancel();
+    _delay = null;
+    _report?.cancel();
+    _report = null;
+    _unread = null;
+  }
+
+  void _reportIn(Duration time) {
+    if (widget.onEnd == null) return;
+    _report = Timer(time, () {
+      _report = null;
+      widget.onEnd?.call();
+    });
+  }
+
+  /// Be at the end, without having run there and so without reporting it.
+  void _arrive() {
+    _arriving = true;
+    _progress.value = 1;
+    _arriving = false;
+  }
+
+  bool _arriving = false;
 
   void _onStatus(AnimationStatus s) {
-    if (s == AnimationStatus.completed && !_settling) widget.onEnd?.call();
+    if (s == AnimationStatus.completed && !_arriving) widget.onEnd?.call();
   }
 
   /// A run nothing on screen reads (a tint, a still gradient) and nobody waits
-  /// for is cut short: it would only keep the display awake.
+  /// for only keeps the display awake: let go of it. A loop may yet come to
+  /// read it, and keeps the display awake as it is.
   void _onProgress() {
-    if (_progress.isAnimating &&
-        _reads.progress == false &&
-        widget.onEnd == null &&
-        widget.controller == null) {
-      _progress.value = 1;
-    }
+    if (_reads.progress != false || !_progress.isAnimating) return;
+    if (widget.onEnd != null || widget.controller != null) return;
+    if (widget._loops.isNotEmpty) return;
+    final stamp = currentFrameStamp();
+    if (stamp == null) return;
+    _unread = (_progress.value, stamp);
+    _arrive();
+  }
+
+  /// Something new to show: a text that has just been fetched, another effect.
+  /// It joins the run where that would be by now, had it been kept.
+  void _rejoin() {
+    final unread = _unread;
+    final now = currentFrameStamp();
+    if (unread == null || now == null) return;
+    _unread = null;
+    final (value, since) = unread;
+    final length = widget.duration.inMicroseconds;
+    if (length <= 0) return;
+    final by = value + (now - since).inMicroseconds / length;
+    if (by >= 1) return;
+    _reads.progress = null;
+    _progress.forward(from: by);
   }
 
   /// Run the clock only while some effect needs it — a loop, or a cursor
@@ -429,7 +495,7 @@ class _KineticTextState extends State<KineticText>
 
   @override
   void dispose() {
-    _cancelDelay();
+    _halt();
     widget.controller?._detach(this);
     _clock.dispose();
     _progress.dispose();
@@ -452,10 +518,11 @@ class _KineticTextState extends State<KineticText>
         MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
     final align = widget.textAlign ?? defaults.textAlign ?? TextAlign.start;
     final maxLines = widget.maxLines ?? defaults.maxLines;
-    final overflow = widget.overflow ?? defaults.overflow;
+    final overflow = widget.overflow ?? style.overflow ?? defaults.overflow;
     final locale = widget.locale ?? Localizations.maybeLocaleOf(context);
-    final heightBehavior =
-        widget.textHeightBehavior ?? defaults.textHeightBehavior;
+    final heightBehavior = widget.textHeightBehavior ??
+        defaults.textHeightBehavior ??
+        DefaultTextHeightBehavior.maybeOf(context);
     final strut = widget.strutStyle ??
         (widget.pinLineHeight
             ? StrutStyle.fromTextStyle(style, forceStrutHeight: true)
@@ -699,6 +766,7 @@ class _RenderKineticText extends RenderBox
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
+    FontArrivals.keepCount();
     _progress.addListener(_onProgress);
     _clock.addListener(markNeedsPaint);
   }

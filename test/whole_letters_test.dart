@@ -128,6 +128,10 @@ void main() {
         'office': ['o', 'ffi', 'c', 'e'],
         'fi fl': ['fi', 'fl'],
         'لا': ['لا'],
+        'لاَ': ['لاَ'], // a mark on its last letter
+        // One right beside another.
+        'fifi': ['fi', 'fi'],
+        'دلالات': ['د', 'لا', 'لا', 'ت'],
         // As wide as each other, and still two letters.
         'nun': ['n', 'u', 'n'],
         'بتن': ['ب', 'ت', 'ن'],
@@ -139,6 +143,18 @@ void main() {
         for (var i = 0; i < s.units.length; i++) {
           expect(s.units[i].index, i);
         }
+        s.dispose();
+      }
+    }, skip: !haveLeraw);
+
+    test('are one unit however tight the text is set', () {
+      final free = shape('Big office');
+      final tight = shape('Big office', maxWidth: free.width, maxLines: 1);
+      expect(unitsOf(tight), unitsOf(free));
+      final cut = shape('An office somewhere',
+          maxWidth: 100, maxLines: 1, ellipsis: '…');
+      expect(unitsOf(cut), ['A', 'n', 'o', 'ffi']);
+      for (final s in [free, tight, cut]) {
         s.dispose();
       }
     }, skip: !haveLeraw);

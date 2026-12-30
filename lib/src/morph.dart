@@ -386,6 +386,10 @@ class MorphDiff {
   final int suffix;
 
   /// Diff [from] and [to] by unit text.
+  ///
+  /// Where letters join, the one beside the change may take another form with
+  /// it: the last letter of گەشت opens up in the middle of گەشتەکان. That is
+  /// another shape, not the same letter somewhere else, so it is not shared.
   static MorphDiff between(ShapedText from, ShapedText to) {
     final a = from.units;
     final b = to.units;
@@ -411,6 +415,13 @@ class MorphDiff {
         same(a[a.length - 1 - suffix], b[b.length - 1 - suffix])) {
       suffix++;
     }
+    bool reformed(UnitBox x, UnitBox y) =>
+        x.direction == TextDirection.rtl &&
+        (x.width - y.width).abs() > x.rect.height * 0.02;
+    if (prefix > 0 && reformed(a[prefix - 1], b[prefix - 1])) prefix--;
+    if (suffix > 0 && reformed(a[a.length - suffix], b[b.length - suffix])) {
+      suffix--;
+    }
     return MorphDiff(prefix: prefix, suffix: suffix);
   }
 }
@@ -418,13 +429,14 @@ class MorphDiff {
 /// A label that rewrites itself in place: when [text] changes, the letters the
 /// two values share stay (gliding to their new position if the width moved),
 /// and the letters that differ leave and arrive in the chosen [morph] style.
-/// With [keepShared] false every letter is exchanged.
-/// The box's width eases between the two widths underneath.
+/// With [keepShared] false every letter is exchanged. The box eases between
+/// the two sizes underneath.
 ///
 /// Single-line. Interrupt-safe — a new [text] mid-flight picks every letter up
 /// from where it is and re-points the morph at the latest value: no letter
 /// jumps to a value it had not finished arriving at, and the box keeps easing
-/// from the width it has. Reduced motion sets the new text instantly.
+/// from the size it has. Reduced motion sets the new text instantly, in the
+/// same place.
 ///
 /// Reports a text baseline, so it sits in a baseline-aligned `Row` beside a
 /// [Text], and is its own repaint boundary.
@@ -493,7 +505,7 @@ class TextMorph extends StatefulWidget {
   /// Length of one exchange.
   final Duration duration;
 
-  /// The ease the box width follows between the two texts.
+  /// The ease the box follows between the sizes of the two texts.
   final Curve widthCurve;
 
   /// Where each text sits inside the box while the width moves. When set it
@@ -562,9 +574,9 @@ class _TextMorphState extends State<TextMorph>
   final _Shaped _leaving = _Shaped();
 
   /// Mid-flight when the text changed: how each letter of the leaving value
-  /// stood, how wide the box was, and what else was still on the screen.
+  /// stood, how large the box was, and what else was still on the screen.
   List<UnitPose>? _stances;
-  double? _startWidth;
+  Size? _startSize;
   List<_Trace> _traces = const [];
 
   _MorphPainter? _painter;
@@ -579,6 +591,7 @@ class _TextMorphState extends State<TextMorph>
       value: widget.intro ? 0 : 1,
     )..addStatusListener(_onStatus);
     if (!widget.intro) _from = _to;
+    _fromStyle = widget.style;
   }
 
   bool _introduced = false;
@@ -618,7 +631,7 @@ class _TextMorphState extends State<TextMorph>
     }
     _traces = const [];
     _stances = null;
-    _startWidth = null;
+    _startSize = null;
   }
 
   @override
@@ -639,7 +652,7 @@ class _TextMorphState extends State<TextMorph>
       // is the one that leaves now, and gives its shared letters to the new
       // value. The other finishes leaving behind it.
       keep = flying.mostlyLeaving(p);
-      _startWidth = flying.widthAt(p);
+      _startSize = flying.sizeAt(p);
       _stances = flying.stancesAt(p, ofLeaving: keep);
       final other = keep ? _shown : _leaving;
       final (kept, gone) = flying.tracesAt(p, ofLeaving: !keep);
@@ -699,32 +712,35 @@ class _TextMorphState extends State<TextMorph>
         : null;
     final label = widget.semanticsLabel ?? _to;
     if (_reduced) {
-      // The same line box the morph would have: no shift for having no motion.
+      // The same line box in the same place as with motion: at its own width,
+      // [alignment] and all, running over on the side the text runs to.
       final style = defaults.style.merge(widget.style);
       final rich = _toSpan;
-      return rich == null
-          ? Text(
-              _to,
-              style: style,
-              strutStyle: strutOf(style),
-              maxLines: 1,
-              softWrap: false,
-              overflow: TextOverflow.visible,
-              textAlign: widget.textAlign,
-              textDirection: direction,
-              semanticsLabel: label,
-            )
-          : Text.rich(
-              rich,
-              style: style,
-              strutStyle: strutOf(style),
-              maxLines: 1,
-              softWrap: false,
-              overflow: TextOverflow.visible,
-              textAlign: widget.textAlign,
-              textDirection: direction,
-              semanticsLabel: label,
-            );
+      return OverflowBox(
+        alignment: _alignFor(direction, defaults.textAlign),
+        minWidth: 0,
+        maxWidth: double.infinity,
+        minHeight: 0,
+        maxHeight: double.infinity,
+        fit: OverflowBoxFit.deferToChild,
+        child: rich == null
+            ? Text(
+                _to,
+                style: style,
+                strutStyle: strutOf(style),
+                maxLines: 1,
+                textDirection: direction,
+                semanticsLabel: label,
+              )
+            : Text.rich(
+                rich,
+                style: style,
+                strutStyle: strutOf(style),
+                maxLines: 1,
+                textDirection: direction,
+                semanticsLabel: label,
+              ),
+      );
     }
     final bold = MediaQuery.boldTextOf(context);
     final scaler =
@@ -746,7 +762,8 @@ class _TextMorphState extends State<TextMorph>
         maxLines: 1,
         strut: strutOf(style),
         locale: locale,
-        heightBehavior: defaults.textHeightBehavior,
+        heightBehavior: defaults.textHeightBehavior ??
+            DefaultTextHeightBehavior.maybeOf(context),
       );
     }
 
@@ -754,8 +771,7 @@ class _TextMorphState extends State<TextMorph>
     final to = _shown.text!;
     final ShapedText from;
     if (_c.value < 1) {
-      stale |=
-          _leaving.sync(specOf(_from, _fromStyle ?? widget.style, _fromSpan));
+      stale |= _leaving.sync(specOf(_from, _fromStyle, _fromSpan));
       from = _leaving.text!;
       // Cut into other units since (words for letters, a font with other
       // ligatures): how the old ones stood says nothing about these.
@@ -775,7 +791,7 @@ class _TextMorphState extends State<TextMorph>
       align: _alignFor(direction, defaults.textAlign),
       fromAlign: _alignFor(directionOf(_from), defaults.textAlign),
       widthCurve: widget.widthCurve,
-      startWidth: _startWidth,
+      startSize: _startSize,
       stances: _stances,
       traces: _traces,
       stale: stale,
@@ -894,8 +910,7 @@ class _RenderMorphBox extends RenderProxyBox {
   /// its own layout may not have it read for it.
   Size _box = Size.zero;
 
-  Size get _wanted =>
-      Size(_painter.widthAt(_painter.progress.value), _painter.height);
+  Size get _wanted => _painter.sizeAt(_painter.progress.value);
 
   void _onProgress() {
     if (_wanted != _laidOut) markNeedsLayout();
@@ -961,13 +976,12 @@ class _MorphPainter extends CustomPainter {
     required this.align,
     required this.fromAlign,
     required this.widthCurve,
-    required this.startWidth,
+    required this.startSize,
     required this.stances,
     required this.traces,
     required this.stale,
-  })  : _fromWidth = startWidth ?? from.width,
-        _toWidth = to.width,
-        height = math.max(from.height, to.height),
+  })  : _fromSize = startSize ?? from.size,
+        _toSize = to.size,
         super(repaint: progress);
 
   /// The leaving text; [to] itself while nothing moves. Let go of once it has
@@ -985,8 +999,8 @@ class _MorphPainter extends CustomPainter {
   final Alignment fromAlign;
   final Curve widthCurve;
 
-  /// How wide the box was when this exchange cut another one short.
-  final double? startWidth;
+  /// How large the box was when this exchange cut another one short.
+  final Size? startSize;
 
   /// How each letter of [from] stood when this exchange cut another one short.
   final List<UnitPose>? stances;
@@ -1049,13 +1063,23 @@ class _MorphPainter extends CustomPainter {
 
   // --- the box ---------------------------------------------------------------
 
-  final double _fromWidth;
-  final double _toWidth;
-  final double height;
+  final Size _fromSize;
+  final Size _toSize;
 
-  /// The width of the box at [p].
-  double widthAt(double p) =>
-      p >= 1 ? _toWidth : lerp(_fromWidth, _toWidth, widthCurve.transform(p));
+  /// The size the box asks for at [p].
+  Size sizeAt(double p) {
+    if (p >= 1) return _toSize;
+    final e = widthCurve.transform(p);
+    return Size(
+      lerp(_fromSize.width, _toSize.width, e),
+      lerp(_fromSize.height, _toSize.height, e),
+    );
+  }
+
+  /// The size it was last painted at: what it was given may be less.
+  Size? _painted;
+
+  Size _boxAt(double p) => _painted ?? sizeAt(p);
 
   /// The baseline of the new text in a box of [size].
   double baselineIn(Size size, TextBaseline baseline) =>
@@ -1123,8 +1147,7 @@ class _MorphPainter extends CustomPainter {
     }
     final n = _toPoses.length;
     if (n > _toMid.length) {
-      final shift =
-          _origin(from, size, fromAlign).dx - _origin(to, size, align).dx;
+      final shift = _shiftIn(size);
       final rest = 1 - KineticEase.arrive.transform(p);
       for (var i = 0; i < n; i++) {
         if (i == diff.prefix) i += _toMid.length;
@@ -1132,8 +1155,10 @@ class _MorphPainter extends CustomPainter {
         final j = _sharedWith(i);
         final pose = _toPoses[i];
         if (stances != null) _soften(stances![j], pose, rest);
-        pose.dx +=
-            (shift + from.units[j].rect.left - to.units[i].rect.left) * rest;
+        pose
+          ..dx += (shift.dx + from.units[j].rect.left - to.units[i].rect.left) *
+              rest
+          ..dy += shift.dy * rest;
       }
     }
     final inP = _inAt(p);
@@ -1147,6 +1172,13 @@ class _MorphPainter extends CustomPainter {
       if (g != null) glint!(i, g);
     }
   }
+
+  /// From a place in [to] to the same place in [from], both sitting in a box
+  /// of [size] — the same place on the line: down to its baseline.
+  Offset _shiftIn(Size size) =>
+      _origin(from, size, fromAlign) -
+      _origin(to, size, align) +
+      Offset(0, from.lines.first.baseline - to.lines.first.baseline);
 
   /// The unit of [from] that unit [i] of [to] was, for a shared one.
   int _sharedWith(int i) =>
@@ -1184,7 +1216,7 @@ class _MorphPainter extends CustomPainter {
   bool mostlyLeaving(double p) {
     if (_fromMid.isEmpty || _toMid.isEmpty) return false;
     _poseLeaving(p, null);
-    _poseArriving(p, Size(widthAt(p), height), null);
+    _poseArriving(p, _boxAt(p), null);
     double presence(List<UnitPose> poses, List<int> of) =>
         of.fold<double>(0, (sum, i) => sum + poses[i].opacity) / of.length;
     return presence(_fromPoses, _fromMid) > presence(_toPoses, _toMid);
@@ -1192,20 +1224,20 @@ class _MorphPainter extends CustomPainter {
 
   /// How every letter of one of the two texts stands at [p]: [from], or [to].
   List<UnitPose> stancesAt(double p, {required bool ofLeaving}) {
-    final size = Size(widthAt(p), height);
+    final size = _boxAt(p);
     _poseArriving(p, size, null);
     if (!ofLeaving) return _toPoses;
     _poseLeaving(p, null);
     // The shared letters are drawn as the new text's: seen from the old one.
-    final shift =
-        _origin(to, size, align).dx - _origin(from, size, fromAlign).dx;
     for (var i = 0; i < _toPoses.length; i++) {
       if (i == diff.prefix) i += _toMid.length;
       if (i >= _toPoses.length) break;
       final j = _sharedWith(i);
+      final shift = _shiftIn(size);
       _copy(_toPoses[i], _fromPoses[j]);
-      _fromPoses[j].dx +=
-          shift + to.units[i].rect.left - from.units[j].rect.left;
+      _fromPoses[j]
+        ..dx += to.units[i].rect.left - from.units[j].rect.left - shift.dx
+        ..dy -= shift.dy;
     }
     return _fromPoses;
   }
@@ -1246,6 +1278,7 @@ class _MorphPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    _painted = size;
     final p = progress.value;
     final toOrigin = _origin(to, size, align);
     if (p >= 1) {
@@ -1288,7 +1321,7 @@ class _MorphPainter extends CustomPainter {
       oldDelegate.align != align ||
       oldDelegate.fromAlign != fromAlign ||
       oldDelegate.widthCurve != widthCurve ||
-      oldDelegate.startWidth != startWidth ||
+      oldDelegate.startSize != startSize ||
       !identical(oldDelegate.stances, stances) ||
       !identical(oldDelegate.traces, traces);
 }

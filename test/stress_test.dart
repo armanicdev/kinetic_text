@@ -26,12 +26,15 @@ const _texts = [
   'لا لَا سڵاو Hello',
   'supercalifragilisticexpialidocious and more',
   'two\nlines\n',
-  '🙂👨‍👩‍👧 ok 🇮🇶',
   '\u200F.',
   'On',
   'Off',
   '日本語テキスト',
 ];
+
+/// Not for a label that may end in an ellipsis: without an emoji font, as in
+/// a test, the engine itself can hang cutting emoji short.
+const _anyText = [..._texts, '🙂👨‍👩‍👧 ok 🇮🇶'];
 
 final _effects = <TextEffect>[
   const Rise(),
@@ -136,7 +139,7 @@ class _Monkey {
   }
 
   Widget _newMorph() => TextMorph(
-        _pick(_texts),
+        _pick(_anyText),
         style: _style(),
         morph: _pick(_morphs),
         unit: _pick(TextUnit.values),
@@ -149,7 +152,7 @@ class _Monkey {
       );
 
   Widget _newTicker() => TickerText(
-        _pick(_texts),
+        _pick(_anyText),
         style: _style(),
         anchor: _pick(TickerAnchor.values),
         direction: _pick(RollDirection.values),

@@ -19,6 +19,47 @@ const second = Duration(seconds: 1);
 void main() {
   setUpAll(loadLeraw);
 
+  testWidgets('an exchange sets off from the old value as it stood',
+      (tester) async {
+    final key = GlobalKey();
+    Widget morph(String text, MorphStyle style, Alignment align,
+            {TextStyle? ink}) =>
+        page(RepaintBoundary(
+          key: key,
+          child: SizedBox(
+            width: 260,
+            height: 90,
+            child: Align(
+              alignment: align,
+              child: TextMorph(text,
+                  morph: style, alignment: align, style: ink, duration: second),
+            ),
+          ),
+        ));
+    const large = TextStyle(color: Color(0xFFFF0000), fontSize: 40);
+    for (final style in styles.values) {
+      for (final align in [Alignment.centerLeft, Alignment.center]) {
+        for (final (from, to, ink) in const [
+          ('Autumn', 'Winter', null),
+          ('12,000', '9,000', null),
+          ('Saved', 'Not sent', large), // a look of its own
+          // The last letter opens up to join what comes after it, or closes.
+          ('گەشت', 'گەشتەکان', null),
+          ('کتێبخانە', 'کتێب', null),
+        ]) {
+          await tester.pumpWidget(page(const SizedBox()));
+          await tester.pumpWidget(morph(from, style, align));
+          final before = await shoot(tester, key);
+          await tester.pumpWidget(morph(to, style, align, ink: ink));
+          final after = await shoot(tester, key);
+          expect(before.movedTo(after), lessThan(before.ink * 0.05),
+              reason: '$style: $from → $to');
+        }
+      }
+    }
+    await tester.pumpAndSettle();
+  }, skip: !haveLeraw);
+
   CustomPaint paintOf(WidgetTester tester) =>
       tester.widget<CustomPaint>(find.descendant(
           of: find.byType(TextMorph), matching: find.byType(CustomPaint)));
@@ -201,6 +242,59 @@ void main() {
       }
     }
     expect(heights, {30.0});
+  }, skip: !haveLeraw);
+
+  testWidgets('the box eases between two heights, and then stays',
+      (tester) async {
+    Widget morph(String text, double size) => page(
+        TextMorph(text, style: TextStyle(fontSize: size), duration: second));
+    double height() => tester.getSize(find.byType(TextMorph)).height;
+    await tester.pumpWidget(morph('Big', 60));
+    final big = height();
+    await tester.pumpWidget(morph('small', 20));
+    expect(height(), big);
+    await tester.pump();
+    await tester.pump(second * 0.1);
+    final between = height();
+    expect(between, lessThan(big));
+    await tester.pumpAndSettle();
+    final small = height();
+    expect(small, lessThan(between));
+    await tester.pumpWidget(morph('small', 20)); // a parent rebuild
+    expect(height(), small);
+  });
+
+  testWidgets('it sits in the same place with and without motion',
+      (tester) async {
+    final key = GlobalKey();
+    for (final (text, width, align) in [
+      ('گەشتەکانم لێرە', 40.0, null), // runs over, to the left
+      ('Fresh harvest', 40.0, null), // and to the right
+      ('Sale', 300.0, Alignment.center),
+      ('Sale', 300.0, Alignment.bottomRight),
+      ('گەشت', 300.0, null),
+    ]) {
+      final spans = <(double, double)>[];
+      for (final reduce in [false, true]) {
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester.pumpWidget(page(
+          RepaintBoundary(
+            key: key,
+            child: SizedBox(
+              width: 500,
+              height: 60,
+              child: Center(
+                child: SizedBox(
+                    width: width, child: TextMorph(text, alignment: align)),
+              ),
+            ),
+          ),
+          reduce: reduce,
+        ));
+        spans.add((await shoot(tester, key)).inkSpan);
+      }
+      expect(spans.last, spans.first, reason: '$text in $width');
+    }
   }, skip: !haveLeraw);
 
   testWidgets('it reads the bold-text setting and the locale', (tester) async {

@@ -92,9 +92,9 @@ Characters are laid out one per slot, so use it for figures and Latin labels; fo
 
 ## How letters move
 
-A letter's ink does not stop at its box. Cut a moving letter out along its box and its tail stays behind on the next letter while the letter itself flies off clipped. So `ShapedText` builds **class twins**: the same paragraph laid out again with the same metrics, in which only one class of units keeps its ink and every other code unit is transparent. Units of one class are never near each other, so clipping a class twin to a generous cell (the unit's box plus `ShapedText.overhang` of a line on every side) yields exactly that letter - tails and marks included, none of its neighbours'. The twins stack back into the original pixel for pixel. Characters the font draws as one glyph - an `ffi`, a lam-alef - are one unit, and an ellipsis moves with the letter before it.
+A letter's ink does not stop at its box. Cut a moving letter out along its box and its tail stays behind on the next letter while the letter itself flies off clipped. So `ShapedText` builds **class twins**: the same paragraph laid out again with the same metrics, in which only one class of units keeps its ink and every other code unit is transparent. Units of one class are never near each other, so clipping a class twin to a generous cell (the unit's box plus `ShapedText.overhang` of a line on every side) yields exactly that letter - tails and marks included, none of its neighbours'. The twins stack back into the original pixel for pixel. Characters the font draws as one glyph - an `ffi`, a lam-alef - are one unit, and an ellipsis moves with the letter before it. (The long operators of a code font, like the `===` of JetBrains Mono, are drawn across characters that are not theirs: move those with `TextUnit.word`.)
 
-A moving letter is drawn at rest into a layer whose matrix image filter carries its pose (the trick behind `Transform.filterQuality`), so a 1 px drift or a 0.92 to 1 grow glides at any fraction of a pixel. Neighbours that move as one share one layer, so joined letters fade without a seam. Settled text is crisp vector text.
+A moving letter is drawn at rest into a layer whose matrix image filter carries its pose (the trick behind `Transform.filterQuality`), so a 1 px drift or a 0.92 to 1 grow glides at any fraction of a pixel. Neighbours that travel or fade together share one layer, so joined letters fade without a seam. Settled text is crisp vector text.
 
 ## Your own effect
 
@@ -127,8 +127,8 @@ A loop is drawn every frame. If yours pauses between gestures, say so, and the l
 
 ## Notes on cost
 
-- Shaping happens once per text/style/width - never on a rebuild that only constructs a fresh effect list, for a new colour, or for a box that resizes without moving a line break; a frame at rest with no ink pass is one plain paint.
-- The class twins (a handful per text - about four on a line of letters) are laid out and recorded once, the first time something moves. Every frame after that replays the recordings: the resting text is one clipped replay per class and each moving letter one small layer, however long the text. Letters that move as one (`stagger: 0`, a cross-fade) share a layer per line.
+- Shaping happens once per text/style/width - never on a rebuild that only constructs a fresh effect list, for a new colour, or for a box that resizes without moving a letter; a frame at rest with no ink pass is one plain paint.
+- The class twins (a handful per text - about four on a line of letters) are laid out and recorded once, the first time something moves. Every frame after that replays the recordings: the resting text is one clipped replay per class and each moving letter one small layer, however long the text. Letters that travel or fade together (a `Rise` with `stagger: 0`, a cross-fade) share a layer per line; letters that grow, turn or take a tint of their own have one each.
 - `Shimmer`, `Spotlight`, `Sparkle`, `Flicker` and the `Typewriter` cursor schedule no frames while they rest. `Float`, `Wave`, `Sway`, `Pulse`, a breathing `Glow` and a flowing `GradientInk` never do.
 - A layer per letter is what the GPU pays for. For a paragraph, reveal by word or line.
 - `Blur` on every letter of a paragraph is a layer per letter - use word or line units.

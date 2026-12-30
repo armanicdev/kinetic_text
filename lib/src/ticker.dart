@@ -371,12 +371,13 @@ class _TickerTextState extends State<TickerText>
       }
       slot.alphaTo = 1;
       if (d != null && slot.zero == d.$2) {
-        slot.wheelTo = _nearest(slot.wheel, d.$1);
+        slot.wheelTo = _nearest(slot.wheel, d.$1, up: up);
       } else if (d == null && !slot.isDigit) {
         if (slot.target != ch) slot.turnTo(ch, up: up);
       } else {
-        // Digit ↔ non-digit, or another script's digits: a fresh slot,
-        // cross-faded.
+        // Digit ↔ non-digit, or another script's digits: a fresh slot, and
+        // the old one fades out where it stood.
+        if (animate) _model.leaving.add((q, slot..alphaTo = 0));
         slots[q] = _enter(ch, d, up: up, animate: animate);
       }
     }
@@ -421,10 +422,14 @@ class _TickerTextState extends State<TickerText>
     return s;
   }
 
-  /// Absolute target nearest [current] whose value mod 10 == [digit].
-  static double _nearest(double current, int digit) {
-    final k = ((current - digit) / 10).round();
-    return digit + 10.0 * k;
+  /// Absolute target nearest [current] whose value mod 10 == [digit]. Half-way
+  /// round either way, the way the figure turns.
+  static double _nearest(double current, int digit, {required bool up}) {
+    final below = digit + 10.0 * ((current - digit) / 10).floor();
+    final above = below + 10;
+    final nearer = (above - current) - (current - below);
+    if (nearer.abs() < 1e-6) return up ? above : below;
+    return nearer < 0 ? above : below;
   }
 
   void _onTick(Duration elapsed) {
@@ -435,16 +440,15 @@ class _TickerTextState extends State<TickerText>
     final fade = 1 - math.exp(-dt / _tau);
     final spring = _Spring(_omega, _zeta, dt);
     var moving = false;
-    final gone = <int>[];
-    for (final entry in _model.slots.entries) {
-      final s = entry.value;
+    // Move one slot on; false once it has faded away.
+    bool advance(_Slot s) {
       var turn = spring;
       var fr = fade;
       if (s.delay > 0) {
         // Waiting its turn: the wheel and its fade both hold.
         moving = true;
         s.delay -= dt;
-        if (s.delay > 0) continue;
+        if (s.delay > 0) return true;
         final run = -s.delay; // what is left of this frame
         s.delay = 0;
         turn = _Spring(_omega, _zeta, run);
@@ -458,15 +462,15 @@ class _TickerTextState extends State<TickerText>
       }
       if ((s.alphaTo - s.alpha).abs() < 0.004) {
         s.alpha = s.alphaTo;
-        if (s.alphaTo == 0) gone.add(entry.key);
-      } else {
-        s.alpha += (s.alphaTo - s.alpha) * fr;
-        moving = true;
+        return s.alphaTo > 0;
       }
+      s.alpha += (s.alphaTo - s.alpha) * fr;
+      moving = true;
+      return true;
     }
-    for (final q in gone) {
-      _model.slots.remove(q);
-    }
+
+    _model.slots.removeWhere((_, s) => !advance(s));
+    _model.leaving.removeWhere((e) => !advance(e.$2));
     if ((_model.widthTo - _model.width).abs() < 0.05) {
       _model.width = _model.widthTo;
     } else {
@@ -481,18 +485,13 @@ class _TickerTextState extends State<TickerText>
   }
 
   void _settleNow() {
-    final gone = <int>[];
-    for (final entry in _model.slots.entries) {
-      final s = entry.value..rest();
-      s.delay = 0;
-      if (s.alphaTo == 0) {
-        gone.add(entry.key);
-      } else {
-        s.alpha = 1;
-      }
-    }
-    for (final q in gone) {
-      _model.slots.remove(q);
+    _model.slots.removeWhere((_, s) => s.alphaTo == 0);
+    _model.leaving.clear();
+    for (final s in _model.slots.values) {
+      s
+        ..rest()
+        ..delay = 0
+        ..alpha = 1;
     }
     _model.width = _model.widthTo;
     if (_ticker.isActive) _ticker.stop();
@@ -536,12 +535,18 @@ class _Repaint extends ChangeNotifier {
 /// the metrics of the current style, and a glyph painter cache.
 class _TickerModel {
   final Map<int, _Slot> slots = {};
+
+  /// Slots that have given their place to another, fading out in it.
+  final List<(int, _Slot)> leaving = [];
   final _Repaint repaint = _Repaint();
   double width = 0;
   double widthTo = 0;
   double height = 0;
   TickerAnchor anchor = TickerAnchor.right;
   final Map<TextBaseline, double> _baselines = {};
+
+  /// Counts the times the line was measured anew.
+  int measured = 0;
 
   /// The zeros of the digit scripts that turn on a ring: Western,
   /// Arabic-Indic, Extended Arabic-Indic (Persian, Urdu).
@@ -586,6 +591,7 @@ class _TickerModel {
     }
     _dropGlyphs();
     _digitWidths.clear();
+    measured++;
     final probe = _set('0');
     height = probe.height;
     for (final b in TextBaseline.values) {
@@ -673,6 +679,7 @@ class _RenderTickerText extends RenderBox {
 
   final _TickerModel _model;
   double _laidOutWidth = -1;
+  int _laidOutMeasure = -1;
 
   String _label;
   set label(String value) {
@@ -689,7 +696,7 @@ class _RenderTickerText extends RenderBox {
   }
 
   void _onTick() {
-    if (_model.width != _laidOutWidth) {
+    if (_model.width != _laidOutWidth || _model.measured != _laidOutMeasure) {
       markNeedsLayout();
     } else {
       markNeedsPaint();
@@ -744,6 +751,7 @@ class _RenderTickerText extends RenderBox {
   @override
   void performLayout() {
     _laidOutWidth = _model.width;
+    _laidOutMeasure = _model.measured;
     size = constraints.constrain(_contentSize);
   }
 
@@ -751,18 +759,26 @@ class _RenderTickerText extends RenderBox {
   void paint(PaintingContext context, Offset offset) {
     final m = _model;
     final canvas = context.canvas;
-    final keys = m.slots.keys.toList()..sort();
+    final keys = {...m.slots.keys, for (final (q, _) in m.leaving) q}.toList()
+      ..sort();
     // Out from the anchor edge, each slot past the ones before it.
     var from = 0.0;
-    for (final q in keys) {
-      final s = m.slots[q]!;
+    void draw(_Slot s) {
+      final alpha = s.alpha.clamp(0.0, 1.0);
+      if (alpha <= 0.01) return;
       final w = m.slotWidth(s.target);
       final x = m.anchor == TickerAnchor.right ? m.width - from - w : from;
-      from += w;
-      final alpha = s.alpha.clamp(0.0, 1.0);
-      if (alpha > 0.01) {
-        _drawDrum(canvas, s, offset.dx + x, offset.dy, w, alpha);
+      _drawDrum(canvas, s, offset.dx + x, offset.dy, w, alpha);
+    }
+
+    for (final q in keys) {
+      for (final (at, s) in m.leaving) {
+        if (at == q) draw(s);
       }
+      final s = m.slots[q];
+      if (s == null) continue;
+      draw(s);
+      from += m.slotWidth(s.target);
     }
   }
 

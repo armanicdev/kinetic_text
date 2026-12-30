@@ -96,6 +96,19 @@ class Pixels {
     return worst;
   }
 
+  /// The first and the last column with ink in it, in logical pixels.
+  (double, double) get inkSpan {
+    var first = width;
+    var last = -1;
+    for (var i = 3; i < bytes.length; i += 4) {
+      if (bytes[i] < 60) continue;
+      final x = i ~/ 4 % width;
+      if (x < first) first = x;
+      if (x > last) last = x;
+    }
+    return (first / 2, last / 2);
+  }
+
   /// How much ink is somewhere else in [other], in fully covered pixels.
   /// Weighed in blocks of 4 × 4: a letter resampled from another fraction of a
   /// pixel has its edges shaded otherwise, and has not moved.
@@ -138,15 +151,20 @@ class Pixels {
       );
 }
 
-/// Counts what is asked of a canvas, and draws nothing.
+/// Counts what is asked of a canvas, remembers the paragraphs, and draws
+/// nothing.
 class CountingCanvas implements Canvas {
   final Map<Symbol, int> _calls = {};
+  final List<ui.Paragraph> paragraphs = [];
 
   int count(Symbol method) => _calls[method] ?? 0;
 
   @override
   dynamic noSuchMethod(Invocation invocation) {
     _calls.update(invocation.memberName, (n) => n + 1, ifAbsent: () => 1);
+    if (invocation.memberName == #drawParagraph) {
+      paragraphs.add(invocation.positionalArguments.first as ui.Paragraph);
+    }
     return null;
   }
 }

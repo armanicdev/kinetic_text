@@ -160,6 +160,22 @@ void main() {
     await tester.pumpWidget(host(const SizedBox()));
   });
 
+  testWidgets('what comes in during a rest is drawn at the present',
+      (tester) async {
+    final seen = <double>[];
+    Widget label(TextEffect effect) =>
+        host(KineticText('abc', effects: [effect]));
+    await tester.pumpWidget(label(const Shimmer(period: Duration(seconds: 8))));
+    await tester.pump(const Duration(seconds: 3));
+    for (var i = 0; i < 40; i++) {
+      await tester.pump(tick * 10);
+    }
+    expect(tester.binding.hasScheduledFrame, isFalse, reason: 'at rest');
+    await tester.pumpWidget(label(_Blip(seen)));
+    expect(seen.first, closeTo(7, 0.001));
+    await tester.pumpWidget(host(const SizedBox()));
+  });
+
   testWidgets('an effect that does not say is drawn every frame',
       (tester) async {
     for (final answer in [null, double.nan, -1.0]) {

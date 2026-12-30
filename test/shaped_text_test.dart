@@ -67,6 +67,15 @@ void main() {
     s.dispose();
   });
 
+  test('what was measured can still be read after dispose', () {
+    final s = shape('one two', unit: TextUnit.word)..dispose();
+    expect(s.units.length, 2);
+    expect(s.lines.length, 1);
+    expect(s.classCount, greaterThan(0));
+    expect(s.unitsInRange(4, 7), [1]);
+    expect(s.lineRectsOf([0, 1]).length, 1);
+  });
+
   test('lineRectsOf groups a slice per wrapped line', () {
     final s = shape('one two three four five six', unit: TextUnit.word, maxWidth: 120);
     final all = [for (final u in s.units) u.index];

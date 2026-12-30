@@ -10,6 +10,7 @@ import '../effect.dart';
 import '../frame.dart';
 import '../internal.dart';
 import '../shaped_text.dart';
+import '../system_fonts.dart';
 
 /// The cascade: each unit rises into place from a little below (or any
 /// side), fading in, one after another along the reading order. The motion
@@ -671,16 +672,19 @@ class Scramble extends TextEffect {
   }
 
   // Stand-in painters, one per (style, scale, glyph). Bounded: the whole
-  // cache is dropped when it grows past a few hundred entries.
+  // cache is dropped when it grows past a few hundred entries — or when a font
+  // arrives, since the one standing in for it is in here.
   static final Map<(TextStyle, TextScaler, String), TextPainter> _standIns = {};
+  static int _fonts = 0;
 
   static TextPainter _standIn(
       TextStyle style, TextScaler scaler, String glyph) {
-    if (_standIns.length > 384) {
+    if (_standIns.length > 384 || _fonts != FontArrivals.count) {
       for (final p in _standIns.values) {
         p.dispose();
       }
       _standIns.clear();
+      _fonts = FontArrivals.count;
     }
     return _standIns.putIfAbsent(
       (style, scaler, glyph),

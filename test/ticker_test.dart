@@ -7,6 +7,12 @@ import 'package:kinetic_text/kinetic_text.dart';
 import 'support/hosts.dart';
 import 'support/ink.dart';
 
+class _On extends Fake implements PaintingContext {
+  _On(this.canvas);
+  @override
+  final Canvas canvas;
+}
+
 void main() {
   setUpAll(loadLeraw);
   final key = GlobalKey();
@@ -56,6 +62,81 @@ void main() {
       }
     }
   }, skip: !haveLeraw);
+
+  testWidgets('five steps either way, a digit turns the way the figure does',
+      (tester) async {
+    double widthOf(int digit) {
+      final s = shape('$digit');
+      final width = s.maxIntrinsicWidth;
+      s.dispose();
+      return width;
+    }
+
+    for (final (from, to, passed) in [
+      ('2', '7', [2, 3, 4, 5, 6, 7]),
+      ('7', '2', [7, 6, 5, 4, 3, 2]),
+      ('12', '7', [2, 1, 0, 9, 8, 7]), // down from twelve
+    ]) {
+      await tester.pumpWidget(page(const SizedBox()));
+      await tester.pumpWidget(ticker(from));
+      await tester.pumpWidget(ticker(to));
+      final seen = <double>{};
+      for (var i = 0; i < 90; i++) {
+        await tester.pump(const Duration(milliseconds: 8));
+        final canvas = CountingCanvas();
+        tester
+            .renderObject(find.byType(TickerText))
+            .paint(_On(canvas), Offset.zero);
+        seen.addAll([for (final p in canvas.paragraphs) p.maxIntrinsicWidth]);
+      }
+      if (from == '12') seen.remove(widthOf(1)); // the ten that fades out
+      final want = {
+        for (final d in passed)
+          if (from != '12' || d != 1) widthOf(d),
+      };
+      expect(seen, want, reason: '$from to $to');
+      await tester.pumpAndSettle();
+    }
+  }, skip: !haveLeraw);
+
+  testWidgets('a sign that a new digit pushes along does not vanish',
+      (tester) async {
+    Future<int> inkOf() async => (await shoot(tester, key)).ink;
+    for (final (from, to) in [(r'$99', r'$100'), (r'$100', r'$99')]) {
+      await tester.pumpWidget(page(const SizedBox()));
+      await tester.pumpWidget(ticker(from));
+      final before = await inkOf();
+      await tester.pumpWidget(ticker(to));
+      expect(await inkOf(), closeTo(before, before * 0.03),
+          reason: '$from to $to, before any time has passed');
+      await tester.pumpAndSettle();
+      final landed = await shoot(tester, key);
+      await tester.pumpWidget(page(const SizedBox()));
+      await tester.pumpWidget(ticker(to));
+      expect((await shoot(tester, key)).worstAgainst(landed), 0);
+    }
+  }, skip: !haveLeraw);
+
+  testWidgets('a new line height is laid out, though no wider', (tester) async {
+    Widget figure(String text, double height) => page(Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            Text('IQD', style: TextStyle(height: height)),
+            TickerText(text, style: TextStyle(height: height)),
+          ],
+        ));
+    for (final text in ['120', '']) {
+      for (final height in [1.0, 2.0, 1.5]) {
+        await tester.pumpWidget(figure(text, height));
+        final want = tester.getRect(find.text('IQD'));
+        final got = tester.getRect(find.byType(TickerText));
+        expect((got.top, got.height), (want.top, want.height),
+            reason: '"$text" at $height');
+      }
+    }
+  });
 
   testWidgets('a new colour does not disturb a turn', (tester) async {
     Future<Pixels> run({required bool recolour}) async {
