@@ -227,6 +227,19 @@ void main() {
     }, skip: !haveLeraw);
   });
 
+  test('what comes after the last letter shown need not be an ellipsis',
+      () async {
+    // Cut at a line break, there is none (up to Flutter 3.50).
+    for (final text in ['one two \nthree', 'one two\r\nthree']) {
+      final s = shape(text, maxLines: 1, ellipsis: '…');
+      final all = await render(s, (c) => s.painter.paint(c, Offset.zero));
+      final (_, right) = all.inkSpan;
+      expect(s.units.last.rect.right, closeTo(right - 40, 3), reason: text);
+      expect(s.lines.single.right, closeTo(right - 40, 3), reason: text);
+      s.dispose();
+    }
+  }, skip: !haveLeraw);
+
   test('a line reaches as far as its ellipsis', () {
     for (final direction in TextDirection.values) {
       final s = shape('A label far too long for it',

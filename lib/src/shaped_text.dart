@@ -1044,13 +1044,14 @@ class _Measure {
       '\uFB1D-\uFDFF\uFE70-\uFEFF\uD802\uD803\uD83A\uD83B]');
 
   /// Whether the last line shown is cut off with an ellipsis after [end]. One
-  /// that ends in a line break never is, whatever comes after.
+  /// that has a line break on it is not, whatever comes after.
   bool _endsInEllipsis(int end) {
     if (painter.ellipsis == null || !painter.didExceedMaxLines) return false;
     var at = end;
     while (at < text.length && _isSpace(text[at])) {
       if (_lineBreak.hasMatch(text[at])) {
-        return _boxesAsGiven(at, at + 1).isEmpty;
+        final two = text.startsWith('\r\n', at); // boxed only as a pair
+        return _boxesAsGiven(at, at + (two ? 2 : 1)).isEmpty;
       }
       at++;
     }
@@ -1602,10 +1603,8 @@ class _Measure {
   /// and moves with it. The engine already counts it into the last letter's
   /// box — unless the text was cut after a space, whose box has it instead.
   void _adoptEllipsis() {
-    if (units.isEmpty || painter.ellipsis == null) return;
-    if (!painter.didExceedMaxLines) return;
+    if (units.isEmpty || !_endsInEllipsis(units.last.end)) return;
     final last = units.last;
-    if (last.end >= text.length) return;
     final held = pieces[last.index] ?? [(last.line, last.rect)];
     final byLine = {for (final (l, r) in held) l: r};
     var grown = false;
