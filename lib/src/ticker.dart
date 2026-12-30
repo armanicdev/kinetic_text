@@ -9,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'drum.dart';
 import 'internal.dart';
 import 'morph.dart' show MorphStyle, TextMorph;
+import 'shaped_text.dart';
 import 'system_fonts.dart';
 
 /// Which physical edge a [TickerText] keys its character slots from.
@@ -530,10 +531,13 @@ class _TickerTextState extends State<TickerText>
 
   @override
   Widget build(BuildContext context) {
+    final label = widget.semanticsLabel ?? widget.text;
     return _TickerRenderWidget(
       model: _model,
-      label: widget.semanticsLabel ?? widget.text,
-      textDirection: Directionality.maybeOf(context) ?? TextDirection.ltr,
+      label: label,
+      textDirection: ShapedText.directionOf(label) ??
+          Directionality.maybeOf(context) ??
+          TextDirection.ltr,
       motionBlur: widget.motionBlur && !_reduced,
     );
   }
@@ -557,7 +561,9 @@ class _TickerModel {
   double widthTo = 0;
   double height = 0;
   TickerAnchor anchor = TickerAnchor.right;
-  final Map<TextBaseline, double> _baselines = {};
+
+  /// The alphabetic baseline of the line, the one a [Text] has.
+  double baseline = 0;
 
   /// Counts the times the line was measured anew.
   int measured = 0;
@@ -608,17 +614,13 @@ class _TickerModel {
     measured++;
     final probe = _set('0');
     height = probe.height;
-    for (final b in TextBaseline.values) {
-      _baselines[b] = probe.computeDistanceToActualBaseline(b);
-    }
+    baseline = probe.computeDistanceToActualBaseline(TextBaseline.alphabetic);
     probe.dispose();
     return change;
   }
 
   /// Measure everything again at the next [restyle], whatever it says.
   void forgetMetrics() => _style = null;
-
-  double baselineOf(TextBaseline baseline) => _baselines[baseline] ?? 0;
 
   TextPainter _set(String ch) => TextPainter(
         text: TextSpan(text: ch, style: _style),
@@ -756,11 +758,11 @@ class _RenderTickerText extends RenderBox {
   @override
   double? computeDryBaseline(
           BoxConstraints constraints, TextBaseline baseline) =>
-      _model.baselineOf(baseline);
+      _model.baseline;
 
   @override
   double? computeDistanceToActualBaseline(TextBaseline baseline) =>
-      _model.baselineOf(baseline);
+      _model.baseline;
 
   @override
   void performLayout() {

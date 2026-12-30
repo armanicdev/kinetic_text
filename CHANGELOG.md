@@ -52,6 +52,10 @@ What is drawn:
   stand-in letters of a `Scramble` too. The text used to stay in the fallback
   font for good.
 - `reduceMotion` takes effect when it changes on a live widget.
+- They line up with a `Text` whichever baseline a row asks for. `Text` answers
+  with its alphabetic one even where the ideographic one is wanted.
+- A screen reader is told the direction of the label it speaks: right to left
+  for a Kurdish `semanticsLabel`, though the figure it stands for has none.
 
 `KineticText`:
 

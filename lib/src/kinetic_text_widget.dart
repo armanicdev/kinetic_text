@@ -510,6 +510,7 @@ class _KineticTextState extends State<KineticText>
       style = style.merge(const TextStyle(fontWeight: FontWeight.bold));
     }
     final text = widget.plainText;
+    final label = widget.semanticsLabel ?? text;
     final direction = widget.textDirection ??
         ShapedText.directionOf(text) ??
         Directionality.maybeOf(context) ??
@@ -569,7 +570,9 @@ class _KineticTextState extends State<KineticText>
       reads: _reads,
       reduced: _reduced,
       clipOverflow: overflow != TextOverflow.visible,
-      label: widget.semanticsLabel ?? text,
+      label: label,
+      labelDirection:
+          widget.textDirection ?? ShapedText.directionOf(label) ?? direction,
     );
   }
 }
@@ -593,6 +596,7 @@ class _KineticRenderWidget extends LeafRenderObjectWidget {
     required this.reduced,
     required this.clipOverflow,
     required this.label,
+    required this.labelDirection,
   });
 
   final ShapeSpec spec;
@@ -605,6 +609,7 @@ class _KineticRenderWidget extends LeafRenderObjectWidget {
   final bool reduced;
   final bool clipOverflow;
   final String label;
+  final TextDirection labelDirection;
 
   @override
   RenderObject createRenderObject(BuildContext context) => _RenderKineticText(
@@ -618,6 +623,7 @@ class _KineticRenderWidget extends LeafRenderObjectWidget {
         reduced,
         clipOverflow,
         label,
+        labelDirection,
       );
 
   @override
@@ -632,7 +638,8 @@ class _KineticRenderWidget extends LeafRenderObjectWidget {
       ..clock = clock
       ..reduced = reduced
       ..clipOverflow = clipOverflow
-      ..label = label;
+      ..label = label
+      ..labelDirection = labelDirection;
   }
 }
 
@@ -655,6 +662,7 @@ class _RenderKineticText extends RenderBox
     this._reduced,
     this._clipOverflow,
     this._label,
+    this._labelDirection,
   );
 
   final _FrameReads _reads;
@@ -674,12 +682,10 @@ class _RenderKineticText extends RenderBox
   set spec(ShapeSpec value) {
     final change = value.compareTo(_spec);
     if (change == RenderComparison.identical) return;
-    final direction = _spec.direction;
     _spec = value;
     if (change == RenderComparison.layout) {
       _dropShape();
       markNeedsLayout();
-      if (value.direction != direction) markNeedsSemanticsUpdate();
       return;
     }
     // A new colour: the letters stay where they are.
@@ -755,6 +761,13 @@ class _RenderKineticText extends RenderBox
   set label(String value) {
     if (value == _label) return;
     _label = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  TextDirection _labelDirection;
+  set labelDirection(TextDirection value) {
+    if (value == _labelDirection) return;
+    _labelDirection = value;
     markNeedsSemanticsUpdate();
   }
 
@@ -876,15 +889,17 @@ class _RenderKineticText extends RenderBox
   Size computeDryLayout(BoxConstraints constraints) => constraints
       .constrain(_measure(constraints.minWidth, constraints.maxWidth).size);
 
+  // A [Text] answers with its alphabetic baseline whichever is asked for. To
+  // line up with one, so does this.
   @override
   double? computeDryBaseline(
           BoxConstraints constraints, TextBaseline baseline) =>
       _measure(constraints.minWidth, constraints.maxWidth)
-          .computeDistanceToActualBaseline(baseline);
+          .computeDistanceToActualBaseline(TextBaseline.alphabetic);
 
   @override
   double? computeDistanceToActualBaseline(TextBaseline baseline) =>
-      _shaped?.baselineOffset(baseline);
+      _shaped?.baselineOffset(TextBaseline.alphabetic);
 
   @override
   void performLayout() {
@@ -926,6 +941,6 @@ class _RenderKineticText extends RenderBox
     super.describeSemanticsConfiguration(config);
     config
       ..label = _label
-      ..textDirection = _spec.direction;
+      ..textDirection = _labelDirection;
   }
 }

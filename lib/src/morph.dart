@@ -716,12 +716,18 @@ class _TextMorphState extends State<TextMorph>
         ? StrutStyle.fromTextStyle(style, forceStrutHeight: true)
         : null;
     final label = widget.semanticsLabel ?? _to;
+    Widget spoken(Widget child) => Semantics(
+          label: label,
+          textDirection:
+              widget.textDirection ?? ShapedText.directionOf(label) ?? ambient,
+          child: ExcludeSemantics(child: child),
+        );
     if (_reduced) {
       // The same line box in the same place as with motion: at its own width,
       // [alignment] and all, running over on the side the text runs to.
       final style = defaults.style.merge(widget.style);
       final rich = _toSpan;
-      return OverflowBox(
+      return spoken(OverflowBox(
         alignment: _alignFor(direction, defaults.textAlign),
         minWidth: 0,
         maxWidth: double.infinity,
@@ -735,7 +741,6 @@ class _TextMorphState extends State<TextMorph>
                 strutStyle: strutOf(style),
                 maxLines: 1,
                 textDirection: direction,
-                semanticsLabel: label,
               )
             : Text.rich(
                 rich,
@@ -743,9 +748,8 @@ class _TextMorphState extends State<TextMorph>
                 strutStyle: strutOf(style),
                 maxLines: 1,
                 textDirection: direction,
-                semanticsLabel: label,
               ),
-      );
+      ));
     }
     final bold = MediaQuery.boldTextOf(context);
     final scaler =
@@ -813,16 +817,10 @@ class _TextMorphState extends State<TextMorph>
     final live = held == null || painter.shouldRepaint(held) ? painter : held;
     _painter = live;
 
-    return Semantics(
-      label: label,
-      textDirection: direction,
-      child: ExcludeSemantics(
-        child: _MorphBox(
-          painter: live,
-          child: CustomPaint(painter: live),
-        ),
-      ),
-    );
+    return spoken(_MorphBox(
+      painter: live,
+      child: CustomPaint(painter: live),
+    ));
   }
 }
 
@@ -963,11 +961,11 @@ class _RenderMorphBox extends RenderProxyBox {
   @override
   double? computeDryBaseline(
           BoxConstraints constraints, TextBaseline baseline) =>
-      _painter.baselineIn(computeDryLayout(constraints), baseline);
+      _painter.baselineIn(computeDryLayout(constraints));
 
   @override
   double? computeDistanceToActualBaseline(TextBaseline baseline) =>
-      _painter.baselineIn(_box, baseline);
+      _painter.baselineIn(_box);
 
   @override
   void performLayout() {
@@ -1094,9 +1092,10 @@ class _MorphPainter extends CustomPainter {
 
   Size _boxAt(double p) => _painted ?? sizeAt(p);
 
-  /// The baseline of the new text in a box of [size].
-  double baselineIn(Size size, TextBaseline baseline) =>
-      _origin(to, size, align).dy + to.baselineOffset(baseline);
+  /// The baseline of the new text in a box of [size]: the alphabetic one, the
+  /// one a [Text] has.
+  double baselineIn(Size size) =>
+      _origin(to, size, align).dy + to.baselineOffset(TextBaseline.alphabetic);
 
   static Offset _origin(ShapedText s, Size box, Alignment a) => Offset(
         (box.width - s.width) * (a.x + 1) / 2,

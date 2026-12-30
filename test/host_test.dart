@@ -420,6 +420,66 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('all three line up with Text, whichever baseline a row asks for',
+      (tester) async {
+    for (final baseline in TextBaseline.values) {
+      await tester.pumpWidget(page(Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.baseline,
+        textBaseline: baseline,
+        children: const [
+          Text('Total', style: TextStyle(fontSize: 60)),
+          Text('99'),
+          KineticText('99', effects: [Rise()]),
+          TextMorph('99'),
+          TickerText('99'),
+        ],
+      )));
+      await tester.pumpAndSettle();
+      final want = tester.getRect(find.byType(Text).at(1));
+      for (final type in [KineticText, TextMorph, TickerText]) {
+        final got = tester.getRect(find.byType(type));
+        expect(got.top, closeTo(want.top, 0.01), reason: '$type, $baseline');
+      }
+    }
+  });
+
+  testWidgets('all three are spoken as Text is', (tester) async {
+    final handle = tester.ensureSemantics();
+    Future<(String, TextDirection?, Size)> spoken(Widget child) async {
+      await tester.pumpWidget(page(const SizedBox()));
+      await tester.pumpWidget(page(SizedBox(width: 300, child: child)));
+      final node = tester.getSemantics(find.byWidget(child));
+      return (node.label, node.textDirection, node.rect.size);
+    }
+
+    const rtl = TextDirection.rtl;
+    for (final (text, direction) in [('Pay now', null), ('لێرە', rtl)]) {
+      final want = await spoken(Text(text, textDirection: direction));
+      for (final child in [
+        KineticText(text, effects: const [Rise()]),
+        TextMorph(text),
+        TextMorph(text, reduceMotion: true),
+        TickerText(text),
+      ]) {
+        expect(await spoken(child), want, reason: '$child, "$text"');
+      }
+    }
+    // A figure read out in words is read the way the words are.
+    const words = 'دوازدە هەزار';
+    for (final child in const [
+      KineticText('12,000', semanticsLabel: words),
+      TextMorph('12,000', semanticsLabel: words),
+      TextMorph('12,000', semanticsLabel: words, reduceMotion: true),
+      TickerText('12,000', semanticsLabel: words),
+    ]) {
+      final (label, direction, _) = await spoken(child);
+      expect((label, direction), (words, rtl), reason: '$child');
+    }
+    await tester.pumpAndSettle();
+    handle.dispose();
+  });
+
   testWidgets('it takes the same hints from around it as Text', (tester) async {
     const text = 'several words in a narrow box';
     for (final (name, style, height) in [
