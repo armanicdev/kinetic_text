@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import 'effect.dart';
@@ -47,8 +48,9 @@ class TextRun {
 class KineticController {
   _KineticTextState? _state;
 
-  /// The progress animation, once attached.
-  Animation<double>? get progress => _state?._progress;
+  /// The progress animation, once attached. Under reduced motion it is at its
+  /// end.
+  Animation<double>? get progress => _state?._shown;
 
   /// True while a [KineticText] is mounted with this controller.
   bool get isAttached => _state != null;
@@ -69,10 +71,10 @@ class KineticController {
   void stop() => _state?._stop();
 
   /// Jump to the resolved end state.
-  void finish() => _state?._finish();
+  void finish() => _state?._jumpTo(1);
 
   /// Jump to the unrevealed start state.
-  void reset() => _state?._reset();
+  void reset() => _state?._jumpTo(0);
 
   /// Let go of [state] — unless another widget has taken this controller over
   /// since. A keyed replacement mounts the new label before it disposes the
@@ -288,7 +290,14 @@ class KineticText extends StatefulWidget {
 
 class _KineticTextState extends State<KineticText>
     with TickerProviderStateMixin, WidgetsBindingObserver {
+  /// The run. Under reduced motion it goes on unseen, for whoever waits for its
+  /// end: that comes when it would have, whatever is done to the run on the
+  /// way.
   late final AnimationController _progress;
+
+  /// What is shown of the run; under reduced motion, its end.
+  late final ProxyAnimation _shown = ProxyAnimation(_progress);
+
   late final LoopClock _clock = LoopClock(this, (time) {
     var next = double.infinity;
     for (final e in widget._loops) {
@@ -307,14 +316,6 @@ class _KineticTextState extends State<KineticText>
   /// Armed while the autoplay waits for its [KineticText.delay].
   Timer? _delay;
 
-  /// What is left of a run that is not shown — motion is reduced, or it takes
-  /// no time. The text is at its end already, and the end is still reported
-  /// when it would have come.
-  Duration? _silent;
-
-  /// Armed while the silent run goes on; not while it is stopped.
-  Timer? _report;
-
   /// Where a run that nothing read was let go of, and at which frame.
   (double, Duration)? _unread;
 
@@ -324,11 +325,15 @@ class _KineticTextState extends State<KineticText>
     _progress = AnimationController(
       vsync: this,
       duration: widget.duration,
-      // Nothing to play is not a run that has ended: no onEnd.
-      value: widget.autoplay && widget.progress == null ? 0 : 1,
-    )
+      // Whether to move is settled here. What does move takes its time.
+      animationBehavior: AnimationBehavior.preserve,
+    );
+    // Nothing to play is not a run that has ended: at the end before anyone
+    // listens, it has nothing to report.
+    if (!widget.autoplay || widget.progress != null) _progress.value = 1;
+    _progress
       ..addStatusListener(_onStatus)
-      ..addListener(_onProgress);
+      ..addListener(_letGo);
     widget.controller?._state = this;
     WidgetsBinding.instance.addObserver(this);
   }
@@ -337,7 +342,10 @@ class _KineticTextState extends State<KineticText>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _readMotionSetting();
-    _autoplay();
+    if (!_autoplayed) {
+      _autoplayed = true;
+      _autoplay();
+    }
     _syncClock();
   }
 
@@ -351,35 +359,18 @@ class _KineticTextState extends State<KineticText>
     final reduced = reducesMotion(context, widget.reduceMotion);
     if (reduced == _reduced) return;
     _reduced = reduced;
-    if (_delay != null) {
-      // Its time comes all the same, and then it plays, or is reported.
-      reduced ? _arrive() : _progress.value = 0;
-      return;
-    }
-    if (!reduced) return; // a silent run stays one
-    _unread = null;
-    if (_progress.status == AnimationStatus.forward) {
-      // Playing, or stopped on the way: the rest of it is not shown.
-      final playing = _progress.isAnimating;
-      _silent = widget.duration * (1 - _progress.value);
-      _arrive();
-      if (playing) _goOn();
-    } else if (_progress.status == AnimationStatus.reverse) {
-      _progress.value = 0;
-    }
+    _shown.parent = reduced ? kAlwaysCompleteAnimation : _progress;
+    reduced ? _letGo() : _rejoin();
   }
 
   /// Play once, on mount.
   void _autoplay() {
-    if (_autoplayed) return;
-    _autoplayed = true;
     if (!widget.autoplay || widget.progress != null) return;
     if (widget.delay == Duration.zero) {
       _play(from: 0);
-      return;
+    } else {
+      _delay = Timer(widget.delay, () => _play(from: 0));
     }
-    if (_reduced) _arrive();
-    _delay = Timer(widget.delay, () => _play(from: 0));
   }
 
   @override
@@ -402,98 +393,82 @@ class _KineticTextState extends State<KineticText>
     _syncClock();
   }
 
+  /// Whether a run is over as it starts: not shown, and waited for by nobody.
+  bool get _pointless => _reduced && widget.onEnd == null;
+
   /// Play [from] there, or on from where it is.
   TickerFuture _play({double? from}) {
-    if (from == null && _silent != null) {
-      _goOn();
-      return TickerFuture.complete();
-    }
-    final unplayed = from != null || _delay != null || _progress.value < 1;
+    if (_pointless) return _jumpTo(1);
     _halt();
-    if (!_reduced && widget.duration > Duration.zero) {
-      return _progress.forward(from: from);
-    }
-    _arrive();
-    if (unplayed) {
-      _silent = widget.duration;
-      _goOn();
-    }
-    return TickerFuture.complete();
+    _starting = true;
+    final run = _progress.forward(from: from);
+    _starting = false;
+    return run;
   }
 
+  bool _starting = false;
+
   TickerFuture _reverse() {
+    if (_pointless) return _jumpTo(0);
     _halt();
-    if (!_reduced) return _progress.reverse();
-    _progress.value = 0;
-    return TickerFuture.complete();
+    return _progress.reverse();
   }
 
   void _stop() {
-    // Whoever plays it on, or finishes it, still hears of its end.
-    final left =
-        _silent ?? (_reduced && _delay != null ? widget.duration : null);
     _halt();
-    _silent = left;
     _progress.stop();
   }
 
-  void _finish() {
-    final unreported = _silent != null || _delay != null || _progress.value < 1;
+  /// Be at [value] at once.
+  TickerFuture _jumpTo(double value) {
     _halt();
-    _arrive();
-    if (unreported) widget.onEnd?.call();
-  }
-
-  void _reset() {
-    _halt();
-    _progress.value = 0;
+    _progress.value = value;
+    return TickerFuture.complete();
   }
 
   /// Nothing that was about to happen will.
   void _halt() {
     _delay?.cancel();
     _delay = null;
-    _report?.cancel();
-    _report = null;
-    _silent = null;
     _unread = null;
   }
 
-  /// Let the silent run go on to its end. Reported from the event loop: a run
-  /// may start in the middle of a build, or again from its own onEnd.
-  void _goOn() {
-    if (_report != null || widget.onEnd == null) return;
-    _report = Timer(_silent!, () {
-      _report = null;
-      _silent = null;
-      widget.onEnd?.call();
-    });
+  void _onStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed || widget.onEnd == null) return;
+    if (!_starting) {
+      widget.onEnd!();
+      return;
+    }
+    // A run that takes no time is over as it starts: in the middle of a build,
+    // maybe, or of its own onEnd. That is reported once the frame is done.
+    final report = _report = Object();
+    SchedulerBinding.instance
+      ..addPostFrameCallback((_) {
+        if (!identical(report, _report)) return;
+        _report = null;
+        widget.onEnd?.call();
+      })
+      ..ensureVisualUpdate();
   }
 
-  /// Be at the end, without having run there and so without reporting it.
-  void _arrive() {
-    _arriving = true;
-    _progress.value = 1;
-    _arriving = false;
-  }
+  /// Set while there is an end that has yet to be reported.
+  Object? _report;
 
-  bool _arriving = false;
-
-  void _onStatus(AnimationStatus s) {
-    if (s == AnimationStatus.completed && !_arriving) widget.onEnd?.call();
-  }
-
-  /// A run nothing on screen reads (a tint, a still gradient) and nobody waits
-  /// for only keeps the display awake: let go of it. A loop may yet come to
-  /// read it, and keeps the display awake as it is.
-  void _onProgress() {
-    if (_reads.progress != false || !_progress.isAnimating) return;
-    if (widget.onEnd != null || widget.controller != null) return;
+  /// A run that nothing on the screen reads (a tint, a still gradient) and
+  /// nobody waits for only keeps the display awake: let go of it.
+  void _letGo() {
+    if (!_progress.isAnimating || widget.onEnd != null) return;
+    if (_reduced) {
+      _progress.value = _progress.status == AnimationStatus.reverse ? 0 : 1;
+      return;
+    }
+    if (_reads.progress != false || widget.controller != null) return;
+    // A loop may yet come to read it, and keeps the display awake as it is.
     if (widget._loops.isNotEmpty) return;
     final stamp = currentFrameStamp();
     if (stamp == null) return;
     _unread = (_progress.value, stamp);
-    _arrive();
+    _progress.value = 1;
   }
 
   /// Something new to show: a text that has just been fetched, another effect.
@@ -501,7 +476,7 @@ class _KineticTextState extends State<KineticText>
   void _rejoin() {
     final unread = _unread;
     final now = currentFrameStamp();
-    if (unread == null || now == null) return;
+    if (_reduced || unread == null || now == null) return;
     _unread = null;
     final (value, since) = unread;
     final length = widget.duration.inMicroseconds;
@@ -526,6 +501,7 @@ class _KineticTextState extends State<KineticText>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _halt();
+    _report = null;
     widget.controller?._detach(this);
     _clock.dispose();
     _progress.dispose();
@@ -595,7 +571,7 @@ class _KineticTextState extends State<KineticText>
       softWrap: widget.softWrap ?? defaults.softWrap,
       effects: widget.effects,
       runEffects: runEffects,
-      progress: widget.progress ?? _progress,
+      progress: widget.progress ?? _shown,
       clock: _clock,
       reads: _reads,
       reduced: _reduced,
@@ -961,13 +937,15 @@ class _RenderKineticText extends RenderBox
         poses: _poses,
       );
       paintFrame(canvas, frame, origin: offset);
-      // An effect without a letter to act on, all of them past an ellipsis,
-      // has not had its say.
-      _reads.progress = frame.readsProgress
-          ? true
-          : effects.any((e) => e.$2.isEmpty)
-              ? null
-              : false;
+      if (_reduced) {
+        _reads.progress = false; // it is at its end, whatever the run does
+      } else if (frame.readsProgress) {
+        _reads.progress = true;
+      } else {
+        // An effect without a letter to act on, all of them past an ellipsis,
+        // has not had its say.
+        _reads.progress = effects.any((e) => e.$2.isEmpty) ? null : false;
+      }
     }
     if (clip) canvas.restore();
   }

@@ -645,6 +645,8 @@ class _TextMorphState extends State<TextMorph>
       vsync: this,
       duration: widget.duration,
       value: widget.intro ? 0 : 1,
+      // Whether to move is settled here. What does move takes its time.
+      animationBehavior: AnimationBehavior.preserve,
     )..addStatusListener(_onStatus);
     if (!widget.intro) _from = _to;
     _fromStyle = widget.style;

@@ -7,7 +7,7 @@
 - **Every letter moves whole.** A glyph's ink reaches past its box - the tail of a Kurdish `ڕ` and the V under it, an italic `f`, a stacked mark. A moving letter carries all of it and leaves nothing behind on its neighbours (see [How letters move](#how-letters-move)).
 - **Reads the way its words do.** A label takes the direction of its own text unless told otherwise, and every sweep, marker, trace and cursor follows the words it runs over - a Kurdish word in an English line shimmers right to left.
 - **Effects compose.** A cascade, a shimmer and a rainbow on the same word all write into one pose per letter. Stagger in reading order, reverse, from the centre, from the edges, or scattered.
-- **Reduced motion is a first-class path.** One-shots resolve to their end state, loops go quiet, fills, markers and glows stay.
+- **Reduced motion is a first-class path.** With Android's "Remove animations" or iOS's "Reduce Motion" on, one-shots resolve to their end state, loops go quiet, fills, markers and glows stay. `reduceMotion` decides it for one label.
 - **Lays out like `Text`.** Reads the ambient `DefaultTextStyle`, text scale and bold-text setting; wraps to its constraints; reports intrinsic sizes and a text baseline (so it sits in a baseline-aligned `Row` or an `IntrinsicWidth` like any text); speaks its plain text to assistive technology.
 - **Cheap when still, and while it moves.** A finished reveal is one plain paint, and a loop that rests - a shimmer between sweeps, a blinking cursor - schedules no frames until it moves again. A moving letter costs the same in a paragraph as in a word. Effects compare by value, so a parent rebuild never re-lays the paragraph out.
 

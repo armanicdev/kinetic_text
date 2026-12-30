@@ -23,10 +23,11 @@ Measured in release builds, against 1.2.1:
   second instead of sixty. A label with nothing to play is still at once.
 - **`TextMorph`** builds an exchange once instead of every frame, and shapes
   each text once: half the work on mount and on every change.
-- **Shaping** is two to three times faster, and is skipped altogether for a
-  new colour (a theme fading from light to dark) and for a box that resizes
-  without moving a letter. Letters are only measured once something acts on
-  them.
+- **Shaping** is about three times faster for Latin text and twice for Kurdish.
+  Arabic full of ligatures, which are now found and kept whole, takes as long
+  as it did. It is skipped altogether for a new colour (a theme fading from
+  light to dark) and for a box that resizes without moving a letter. Letters
+  are only measured once something acts on them.
 
 ### Fixed
 
@@ -43,6 +44,10 @@ What is drawn:
 - **The ellipsis** of a text cut after a space vanished while anything moved.
   It belongs to the last letter now, and moves with it.
 - A word broken over several lines moves with all of its lines.
+- `TextUnit.line` gives every line its unit. A short right-to-left line before
+  a line break had none, and was missing until the end.
+- An underline or a background on the base style of a `KineticText.rich` stays
+  on the line. It used to break up and fly off with the letters.
 - `MorphStyle.fold` leaves no hairlines above and below the text.
 - `Scramble` sets its stand-ins in the full style of nested spans.
 
@@ -51,6 +56,8 @@ What is drawn:
 - **A font that loads late** (`google_fonts`, a web font) is picked up, by the
   stand-in letters of a `Scramble` too. The text used to stay in the fallback
   font for good.
+- **iOS's "Reduce Motion" is honoured.** Only Android's "Remove animations"
+  was: iOS says it another way.
 - `reduceMotion` takes effect when it changes on a live widget.
 - They line up with a `Text` whichever baseline a row asks for. `Text` answers
   with its alphabetic one even where the ideographic one is wanted.
@@ -65,8 +72,9 @@ What is drawn:
   by hand, the label used to play again when the delay ran out.
 - `onEnd` may call `setState` under reduced motion and with a `duration` of
   zero; it used to be called in the middle of a build. Under reduced motion it
-  is called when the run would have ended, for a replay too — and never for a
-  label with `autoplay: false` that did not play.
+  is called when the run would have ended, for a replay too, whatever a
+  controller does to the run on the way. It is never called for a label that
+  does not play: one with `autoplay: false`, or with a `progress` of its own.
 - The ambient `DefaultTextStyle.softWrap` and `DefaultTextHeightBehavior`, and
   a style's own `overflow`, are honoured as `Text` honours them.
 - `StaggerOrder.center` starts at once on an even number of units. Two words
@@ -81,8 +89,10 @@ What is drawn:
   jump off, leaving a gap in the word; now the two forms are exchanged.
 - The value on its way out keeps its own look. One without a `style` took on
   that of the value replacing it.
-- A value in another size replaces every letter. Those the two values share
-  used to jump from the one size to the other.
+- A letter in another size is another letter, and is exchanged. One the two
+  values share used to jump from the one size to the other.
+- The old underline fades into the new. Both used to be there in full from the
+  first frame, however far past the box.
 - The box eases from one height to another; it used to stay as tall as the
   taller of the two.
 - Under reduced motion it sits where it sits with motion: the same height, the
@@ -99,7 +109,9 @@ What is drawn:
 - A sign that a new digit pushes along — the `$` of $99 to $100 — fades out
   where it stood. It used to vanish.
 - A slot eases to the width of its new character. What stood beyond it used to
-  jump when a narrow one made way for a wide one.
+  jump when a narrow one made way for a wide one, or when one was dropped just
+  after it had come.
+- Its width eases in an `IntrinsicWidth` too.
 - A new colour mid-roll no longer snaps the width, and a new line height is
   laid out even where the figure is no wider for it.
 - It reads the bold-text setting and the locale.
@@ -117,6 +129,9 @@ What is drawn:
   used to hang from the top of the row.
 - A text with ligatures has fewer units than it had, so its stagger is spread
   over fewer steps.
+- On an iPhone with "Reduce Motion" on, labels now stand still, as they do on
+  an Android phone without animations. `reduceMotion: false` makes one move all
+  the same.
 - Under reduced motion `onEnd` comes after `delay` and `duration`, no longer
   the moment the label is built. A test that counted on that has to wait.
 - An effect that `implements TextEffect` rather than extending it needs a

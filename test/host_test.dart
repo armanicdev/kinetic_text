@@ -124,10 +124,14 @@ void main() {
             reduce: true,
           );
       Future<void> endsAfter(Duration time, int count) async {
-        await tester.pump(time * 0.9);
-        expect(ends, count - 1);
-        await tester.pump(time * 0.2);
+        final before = ends;
+        var frames = 0;
+        while (ends == before && frames < 100) {
+          await tester.pump(const Duration(milliseconds: 5));
+          frames++;
+        }
         expect(ends, count);
+        expect(frames * 5, closeTo(time.inMilliseconds, 15));
       }
 
       await tester.pumpWidget(label(0));
@@ -285,9 +289,29 @@ void main() {
             ends++;
             rebuild();
           }))));
-      await tester.pump(Duration.zero);
+      await tester.pump();
       expect(tester.takeException(), isNull);
       expect(ends, 1);
+      await tester.pumpWidget(page(const SizedBox()));
+      // However it is played, and whatever comes right after.
+      final controller = KineticController();
+      ends = 0;
+      await tester.pumpWidget(page(KineticText('abc',
+          controller: controller,
+          autoplay: false,
+          duration: Duration.zero,
+          onEnd: () => ends++)));
+      for (final (i, then) in [
+        controller.finish,
+        controller.stop,
+        controller.reset,
+      ].indexed) {
+        controller.play();
+        then();
+        expect(ends, i, reason: 'not while it is being played');
+        await tester.pump();
+        expect(ends, i + 1);
+      }
     });
 
     testWidgets('is called once when motion is reduced half-way',
@@ -310,7 +334,9 @@ void main() {
       await tester.pumpWidget(label(reduce: false, delay: delay));
       await tester.pump(quick);
       await tester.pumpWidget(label(reduce: true, delay: delay));
-      await tester.pump(const Duration(seconds: 9));
+      await tester.pump(delay);
+      expect(ends, 1);
+      await tester.pumpAndSettle();
       expect(ends, 2);
     });
   });
@@ -352,6 +378,31 @@ void main() {
       expect(await moving(), isTrue, reason: 'and back');
     }
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('told to move all the same, a label takes its time',
+      (tester) async {
+    // Flutter runs its own animations twenty times as fast then.
+    final platform = tester.platformDispatcher;
+    addTearDown(platform.clearAccessibilityFeaturesTestValue);
+    platform.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    final controller = KineticController();
+    Widget both(String text) => page(Column(children: [
+          KineticText('Hello',
+              controller: controller,
+              reduceMotion: false,
+              duration: const Duration(seconds: 1),
+              effects: const [Rise()]),
+          TextMorph(text,
+              reduceMotion: false, duration: const Duration(seconds: 1)),
+        ]));
+    await tester.pumpWidget(both('Autumn'));
+    await tester.pumpWidget(both('Winter'));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(controller.progress!.value, closeTo(0.5, 0.05));
+    expect(tester.binding.transientCallbackCount, 2);
+    await tester.pumpAndSettle();
   });
 
   testWidgets('reduceMotion takes effect on a live label', (tester) async {
