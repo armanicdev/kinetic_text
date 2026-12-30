@@ -436,15 +436,17 @@ class MorphDiff {
           : _joined(from.text, x.start) != _joined(to.text, y.start);
     }
 
-    // One that changes may change the one it joins, and so on up the word.
+    // One that changes may change the one beside it, and so on up the word.
+    bool apart(int i, int j) =>
+        i < 0 || j >= a.length || a[i].end != a[j].start;
     while (prefix > 0 && reformed(a[prefix - 1], b[prefix - 1], after: true)) {
       prefix--;
-      if (!_joined(from.text, a[prefix].start)) break;
+      if (apart(prefix - 1, prefix)) break;
     }
     while (suffix > 0 &&
         reformed(a[a.length - suffix], b[b.length - suffix], after: false)) {
       suffix--;
-      if (!_joined(from.text, a[a.length - 1 - suffix].end)) break;
+      if (apart(a.length - 1 - suffix, a.length - suffix)) break;
     }
     return MorphDiff(prefix: prefix, suffix: suffix);
   }
@@ -456,31 +458,32 @@ class MorphDiff {
     while (i > 0 && _mark.hasMatch(text[i])) {
       i--; // a vowel sign sits on its letter, and joins nothing
     }
-    return _mayJoin(text[i]) && !_joinsBackOnly.hasMatch(text[i]);
+    return _mayJoin(text[i]) && !_joinsNothingAfter.hasMatch(text[i]);
   }
 
   static final RegExp _mark = RegExp(r'\p{M}', unicode: true);
 
-  /// Whether [letter] is one of those that join their neighbours. Hebrew and
-  /// Thaana are written right to left too, but letter by letter.
+  /// Whether [letter] is of a script whose letters take their form from their
+  /// neighbours. Hebrew and Thaana are written right to left too, but letter by
+  /// letter.
   static bool _mayJoin(String letter) =>
       ShapedText.directionOf(letter) == TextDirection.rtl &&
-      !_apart.hasMatch(letter);
+      !_letterByLetter.hasMatch(letter);
 
-  /// Hebrew, Thaana, Samaritan, the presentation forms and a few others: of
-  /// Joining_Type U in the Unicode Character Database.
-  static final RegExp _apart = RegExp('[\u0590-\u05FF\u0621\u0674\u06E5\u06E6'
-      '\u0780-\u07BF\u07F4\u07F5\u0800-\u083F\u0861\u0866\u0887\u08AD\u08C9'
-      '\uFB1D-\uFDFF\uFE70-\uFEFF]');
+  /// Hebrew, Thaana, Samaritan, and the presentation forms, which have the one
+  /// they have.
+  static final RegExp _letterByLetter = RegExp('[\u0590-\u05FF\u0780-\u07BF'
+      '\u0800-\u083F\uFB1D-\uFDFF\uFE70-\uFEFF]');
 
-  /// The letters that join the one before them, but never the one after: of
-  /// Joining_Type R.
-  static final RegExp _joinsBackOnly = RegExp('[\u0622-\u0625\u0627\u0629'
-      '\u062F-\u0632\u0648\u0671-\u0673\u0675-\u0677\u0688-\u0699\u06C0'
-      '\u06C3-\u06CB\u06CD\u06CF\u06D2-\u06D5\u06EE\u06EF\u0710\u0715-\u0719'
+  /// The letters that join the one before them, or none, but never the one
+  /// after: of Joining_Type R and U in the Unicode Character Database.
+  static final RegExp _joinsNothingAfter = RegExp('[\u0621-\u0625\u0627\u0629'
+      '\u062F-\u0632\u0648\u0671-\u0677\u0688-\u0699\u06C0\u06C3-\u06CB'
+      '\u06CD\u06CF\u06D2-\u06D5\u06E5\u06E6\u06EE\u06EF\u0710\u0715-\u0719'
       '\u071E\u0728\u072A\u072C\u072F\u074D\u0759-\u075B\u076B\u076C\u0771'
-      '\u0773\u0774\u0778\u0779\u0840\u0846\u0847\u0849\u0854\u0856-\u0858'
-      '\u0867\u0869-\u0882\u088E\u08AA-\u08AC\u08AE\u08B1\u08B2\u08B9]');
+      '\u0773\u0774\u0778\u0779\u07F4\u07F5\u0840\u0846\u0847\u0849\u0854'
+      '\u0856-\u0858\u0861\u0866\u0867\u0869-\u0882\u0887\u088E\u08AA-\u08AE'
+      '\u08B1\u08B2\u08B9\u08C9]');
 }
 
 /// A label that rewrites itself in place: when [text] changes, the letters the
