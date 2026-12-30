@@ -499,7 +499,7 @@ class TextMorph extends StatefulWidget {
   /// Whether the units the two texts share at their start and end stay put.
   /// False exchanges every unit, so the whole text leaves and the new one
   /// arrives, even where a letter or a word is the same in both: "Erbil" to
-  /// "Basra" moves the `r` too. So does a [style] of another size or weight.
+  /// "Basra" moves the `r` too. So does a new value in another size.
   final bool keepShared;
 
   /// Length of one exchange.
@@ -578,6 +578,10 @@ class _TextMorphState extends State<TextMorph>
   List<UnitPose>? _stances;
   Size? _startSize;
   List<_Trace> _traces = const [];
+
+  /// Whether the two values are set in different sizes; null until it is seen
+  /// how the exchange starts. A size animated from outside is not another one.
+  bool? _resized;
 
   _MorphPainter? _painter;
 
@@ -670,6 +674,7 @@ class _TextMorphState extends State<TextMorph>
     }
     _to = widget.text;
     _toSpan = widget.span;
+    _resized = null;
     if (_reduced) {
       _forgetFlight();
     } else {
@@ -684,14 +689,6 @@ class _TextMorphState extends State<TextMorph>
     _forgetFlight();
     super.dispose();
   }
-
-  /// Whether a letter is the same shape in [a] as in [b].
-  static bool _sameShapes(TextStyle a, TextStyle b) =>
-      a.fontSize == b.fontSize &&
-      a.fontWeight == b.fontWeight &&
-      a.fontStyle == b.fontStyle &&
-      a.fontFamily == b.fontFamily &&
-      listEquals(a.fontVariations, b.fontVariations);
 
   /// Where a text reading [dir] sits in the box.
   Alignment _alignFor(TextDirection dir, TextAlign? ambient) {
@@ -784,9 +781,11 @@ class _TextMorphState extends State<TextMorph>
       final fromSpec = specOf(_from, _fromStyle, _fromSpan);
       stale |= _leaving.sync(fromSpec);
       from = _leaving.text!;
-      // A letter of another size or weight is another letter: left in place it
-      // would change at once.
-      keepShared &= _sameShapes(fromSpec.span.style!, toSpec.span.style!);
+      // In another size a letter is another letter: kept, it would jump from
+      // the one to the other.
+      final before = fromSpec.span.style!.fontSize ?? kDefaultFontSize;
+      final after = toSpec.span.style!.fontSize ?? kDefaultFontSize;
+      keepShared &= !(_resized ??= (after - before).abs() > before * 0.05);
       // Cut into other units since (words for letters, a font with other
       // ligatures): how the old ones stood says nothing about these.
       if (_stances != null && _stances!.length != from.units.length) {

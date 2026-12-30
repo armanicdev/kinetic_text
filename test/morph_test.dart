@@ -264,6 +264,23 @@ void main() {
     expect(height(), small);
   });
 
+  testWidgets('a size animated from outside does not break up the word',
+      (tester) async {
+    Widget morph(String text, double size) => page(
+        TextMorph(text, style: TextStyle(fontSize: size), duration: second));
+    bool keeps() => (paintOf(tester).painter as dynamic).keepShared as bool;
+    await tester.pumpWidget(morph('Total 1', 20));
+    await tester.pumpWidget(morph('Total 2', 20.4));
+    for (var size = 21.0; size < 30; size++) {
+      await tester.pumpWidget(morph('Total 2', size), duration: second * 0.05);
+      expect(keeps(), isTrue, reason: 'at $size');
+    }
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(morph('Total 3', 20)); // at once, another size
+    expect(keeps(), isFalse);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('it sits in the same place with and without motion',
       (tester) async {
     final key = GlobalKey();

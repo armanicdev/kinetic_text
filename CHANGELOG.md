@@ -76,8 +76,9 @@ What is drawn:
   word opens up to join the next. It used to take its new form at once and
   jump off, leaving a gap in the word; now the two forms are exchanged.
 - The value on its way out keeps its own look. One without a `style` took on
-  that of the value replacing it, and a letter both values have took on a new
-  size or weight at once: it is exchanged now like the others.
+  that of the value replacing it.
+- A value in another size replaces every letter. Those the two values share
+  used to jump from the one size to the other.
 - The box eases from one height to another; it used to stay as tall as the
   taller of the two.
 - Under reduced motion it sits where it sits with motion: the same height, the
