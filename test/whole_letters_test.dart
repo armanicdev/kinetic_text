@@ -192,6 +192,21 @@ void main() {
       for (final text in ['Åse j\nÅse j\nÅse j', 'ڕێژ\nڕێژ\nڕێژ']) {
         await check(shape(text, style: leraw.copyWith(height: 0.5)));
       }
+      // As high as the largest letter in it, not as the first.
+      const small = TextStyle(fontSize: 8);
+      const large = TextStyle(fontSize: 40);
+      await check(shape(
+        '1 ÅÉQj\n2 ÅÉQj\n3 ÅÉQj',
+        unit: TextUnit.line,
+        span: TextSpan(style: leraw.copyWith(height: 0.5), children: const [
+          TextSpan(text: '1 ', style: small),
+          TextSpan(text: 'ÅÉQj\n', style: large),
+          TextSpan(text: '2 ', style: small),
+          TextSpan(text: 'ÅÉQj\n', style: large),
+          TextSpan(text: '3 ', style: small),
+          TextSpan(text: 'ÅÉQj', style: large),
+        ]),
+      ));
     }, skip: !haveLeraw);
 
     test('where a blank line is the last one shown', () async {
@@ -340,15 +355,45 @@ void main() {
       t.dispose();
     });
 
-    test('does not stretch a word to where it stands', () {
-      final john = shape('John', unit: TextUnit.word);
-      for (final open in ['', '\u2066', '\u2068']) {
-        final s = shape('بەخێربێیت ${open}John Smith\u2069 بۆ ئێرە',
-            unit: TextUnit.word);
-        expect(s.units[1].width, closeTo(john.width, 0.5));
+    // As spaced as Material has its body text: a mark is spaced like a letter
+    // then, and has a box of its own.
+    final spaced = leraw.copyWith(letterSpacing: 0.25);
+
+    test('is no letter', () {
+      for (final style in [leraw, spaced]) {
+        final s = shape('Hi \u2068سڵاو\u2069!', style: style);
+        expect(unitsOf(s), ['H', 'i', 'س', 'ڵ', 'ا', 'و', '!']);
         s.dispose();
       }
-      john.dispose();
+    }, skip: !haveLeraw);
+
+    test('does not stretch a word to where it stands', () {
+      for (final style in [leraw, spaced]) {
+        final john = shape('John', style: style, unit: TextUnit.word);
+        for (final open in ['', '\u2066', '\u2068']) {
+          final s = shape('بەخێربێیت ${open}John Smith\u2069 بۆ ئێرە',
+              style: style, unit: TextUnit.word);
+          expect(s.units[1].width, closeTo(john.width, 0.5));
+          s.dispose();
+        }
+        john.dispose();
+      }
+    }, skip: !haveLeraw);
+
+    test('before the line break a text is cut at is no ellipsis', () {
+      for (final (text, bare) in const [
+        ('one two\u200E \nthree', 'one two \nthree'),
+        ('سڵاو هاوڕێ\u200F\nنوێ', 'سڵاو هاوڕێ\nنوێ'),
+        ('سڵاو \u2068Ali\u2069\nنوێ', 'سڵاو Ali\nنوێ'),
+      ]) {
+        for (final style in [leraw, spaced]) {
+          final s = shape(text, style: style, maxLines: 1, ellipsis: '…');
+          final t = shape(bare, style: style, maxLines: 1, ellipsis: '…');
+          expect(s.units.last.width, closeTo(t.units.last.width, 0.6));
+          s.dispose();
+          t.dispose();
+        }
+      }
     }, skip: !haveLeraw);
 
     test('left at the end of a line does not have the word begin there', () {

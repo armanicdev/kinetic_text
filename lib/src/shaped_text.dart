@@ -499,12 +499,21 @@ class ShapedText {
       (span.style?.wordSpacing ?? 0) != 0 ||
       span is TextSpan && (span.children?.any(_isSpaced) ?? false);
 
+  /// Whether lines are moved over to where they belong, rather than left where
+  /// every line starts out: on the left.
+  bool get _aligned => switch (painter.textAlign) {
+        TextAlign.left => false,
+        TextAlign.start || TextAlign.justify => isRtl,
+        TextAlign.end => !isRtl,
+        TextAlign.right || TextAlign.center => true,
+      };
+
   bool _breaksLikeText(TextPainter twin) {
-    if (twin.height != painter.height ||
-        twin.didExceedMaxLines != painter.didExceedMaxLines) {
+    final cut = painter.didExceedMaxLines;
+    if (twin.height != painter.height || twin.didExceedMaxLines != cut) {
       return false;
     }
-    if (!_spaced) return true;
+    if (!_spaced || _metrics.length == 1 && !cut) return true;
     final lines = twin.computeLineMetrics();
     if (lines.length != _metrics.length) return false;
     for (var i = 0; i < lines.length; i++) {
@@ -573,7 +582,7 @@ class ShapedText {
   /// box to the last digit, and none before one it has to align. Whether a line
   /// does is the same matter of rounding as in [_layInk].
   Map<double, Path>? _byShift(TextPainter twin, int cls) {
-    if (!_spaced) return null;
+    if (!_spaced || !_aligned) return null;
     final lines = twin.computeLineMetrics();
     if (lines.length != _metrics.length) return null;
     final shifts = [
@@ -833,16 +842,18 @@ extension ShapedTextInternals on ShapedText {
   }
 }
 
-/// The font size each of [units] of [span] is set in, before any text scaling.
+/// The font size each of [units] of [span] is set in, before any text scaling —
+/// the largest in it, for a word or a line that has several.
 List<double> _fontSizesOf(List<UnitBox> units, InlineSpan span) {
-  final sizes = List<double>.filled(units.length, kDefaultFontSize);
+  final sizes = List<double>.filled(units.length, 0);
   var offset = 0;
-  var i = 0;
+  var next = 0; // the first unit that goes on past [offset]
   void walk(InlineSpan span, double above) {
     final size = span.style?.fontSize ?? above;
     offset += span is TextSpan ? span.text?.length ?? 0 : 1;
-    while (i < units.length && units[i].start < offset) {
-      sizes[i++] = size;
+    for (var i = next; i < units.length && units[i].start < offset; i++) {
+      sizes[i] = math.max(sizes[i], size);
+      if (units[i].end <= offset) next = i + 1;
     }
     if (span is! TextSpan) return;
     for (final c in span.children ?? const <InlineSpan>[]) {
@@ -1048,7 +1059,8 @@ class _Measure {
   bool _endsInEllipsis(int end) {
     if (painter.ellipsis == null || !painter.didExceedMaxLines) return false;
     var at = end;
-    while (at < text.length && _isSpace(text[at])) {
+    while (
+        at < text.length && (_isSpace(text[at]) || _marks.hasMatch(text[at]))) {
       if (_lineBreak.hasMatch(text[at])) {
         final two = text.startsWith('\r\n', at); // boxed only as a pair
         return _boxesAsGiven(at, at + (two ? 2 : 1)).isEmpty;
@@ -1071,16 +1083,8 @@ class _Measure {
   /// Add the unit `[start, end)`, or return false when it has no box of its
   /// own: it is past the last line shown, or it has no width.
   bool _add(int start, int end) {
-    var boxes = _boxes(start, end);
-    if (boxes.length > 1) {
-      // What has no width does not count: a direction mark at the front of a
-      // word may even be left behind on the line before.
-      boxes = [
-        for (final b in boxes)
-          if (b.right > b.left) b,
-      ];
-    }
-    if (boxes.isEmpty || boxes.first.right <= boxes.first.left) return false;
+    final boxes = _boxesOfLetters(start, end);
+    if (boxes.isEmpty) return false;
     var rect = boxes.first.toRect();
     var line = _lineAt(rect);
     if (boxes.length > 1) {
@@ -1098,6 +1102,10 @@ class _Measure {
         pieces[units.length] = [for (final l in held) (l, byLine[l]!)];
       }
     }
+    if (rect.width <= 0) {
+      pieces.remove(units.length);
+      return false;
+    }
     units.add(UnitBox(
       index: units.length,
       start: start,
@@ -1108,6 +1116,30 @@ class _Measure {
     ));
     return true;
   }
+
+  /// The boxes of `[start, end)` but for the direction marks in it.
+  ///
+  /// A mark at the front of a word may stand at the far end of the line,
+  /// wherever the change of direction has put it, or on the line before. Nor
+  /// can its box be told by having no width: in spaced text it is spaced too.
+  List<ui.TextBox> _boxesOfLetters(int start, int end) {
+    if (!_marked) return _boxes(start, end);
+    final boxes = <ui.TextBox>[];
+    var at = start;
+    for (final m in _marks.allMatches(text.substring(start, end))) {
+      if (start + m.start > at) boxes.addAll(_boxes(at, start + m.start));
+      at = start + m.end;
+    }
+    if (end > at) boxes.addAll(_boxes(at, end));
+    return boxes;
+  }
+
+  late final bool _marked = _marks.hasMatch(text);
+
+  /// Direction marks, embeddings and isolates, and the joiners and spaces that
+  /// have no width: nothing that is ever seen, or moves.
+  static final RegExp _marks = RegExp('[\u061C\u200B\u200E\u200F'
+      '\u202A-\u202E\u2060-\u2069\uFEFF]+');
 
   /// How many units in a row may come back without a box before the rest of
   /// the text is taken to be past the last line shown.
@@ -1129,6 +1161,7 @@ class _Measure {
         open = null;
         continue;
       }
+      if (_marked && _marks.matchAsPrefix(g) != null) continue;
       if (_add(open ?? start, offset)) {
         open = null;
         missing = 0;
@@ -1140,9 +1173,8 @@ class _Measure {
     }
   }
 
-  /// A direction mark or an isolate has no width, and nothing to move. Taken
-  /// for part of the letter it is written beside, it would stretch that
-  /// letter's box to wherever the change of direction has put it.
+  /// Characters that say how the text is to be set, most of them unseen. One
+  /// without a box is no part of the letter it is written beside.
   static final RegExp _format = RegExp(r'^\p{Cf}+$', unicode: true);
 
   /// Take `[start, end)` into the unit right before it; false when there is
@@ -1604,15 +1636,26 @@ class _Measure {
   // --- the ellipsis ----------------------------------------------------------
 
   /// The ellipsis has no characters in the text. It belongs to the last unit
-  /// and moves with it. The engine already counts it into the last letter's
-  /// box — unless the text was cut after a space, whose box has it instead.
+  /// and moves with it. The engine counts it into the box of the last character
+  /// shown: mostly that is a letter, but it can be the space after one.
   void _adoptEllipsis() {
-    if (units.isEmpty || !_endsInEllipsis(units.last.end)) return;
+    if (units.isEmpty) return;
     final last = units.last;
+    var at = last.end;
+    while (at > last.start && _marks.hasMatch(text[at - 1])) {
+      at--;
+    }
+    if (!_endsInEllipsis(at)) return;
+    var shown = const <ui.TextBox>[];
+    for (; at < text.length; at++) {
+      final boxes = _boxes(at, at + 1);
+      if (boxes.isEmpty) break;
+      shown = boxes;
+    }
     final held = pieces[last.index] ?? [(last.line, last.rect)];
     final byLine = {for (final (l, r) in held) l: r};
     var grown = false;
-    for (final b in _boxes(last.end, text.length)) {
+    for (final b in shown) {
       final r = b.toRect();
       if (r.width <= 0) continue;
       byLine.update(_lineAt(r), (had) => had.expandToInclude(r),
