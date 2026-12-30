@@ -453,7 +453,8 @@ class MorphDiff {
 
   /// Whether the letters on either side of [at] in [text] join there.
   static bool _joined(String text, int at) {
-    if (at <= 0 || at >= text.length || !_mayJoin(text[at])) return false;
+    if (at <= 0 || at >= text.length) return false;
+    if (!_mayJoin(text[at]) || _joinsNothing.hasMatch(text[at])) return false;
     var i = at - 1;
     while (i > 0 && _mark.hasMatch(text[i])) {
       i--; // a vowel sign sits on its letter, and joins nothing
@@ -475,8 +476,13 @@ class MorphDiff {
   static final RegExp _letterByLetter = RegExp('[\u0590-\u05FF\u0780-\u07BF'
       '\u0800-\u083F\uFB1D-\uFDFF\uFE70-\uFEFF]');
 
+  /// A hamza and a few others that stand by themselves among letters that join:
+  /// of Joining_Type U in the Unicode Character Database.
+  static final RegExp _joinsNothing = RegExp(
+      '[\u0621\u0674\u06E5\u06E6\u07F4\u07F5\u0861\u0866\u0887\u08AD\u08C9]');
+
   /// The letters that join the one before them, or none, but never the one
-  /// after: of Joining_Type R and U in the Unicode Character Database.
+  /// after: of Joining_Type R and U.
   static final RegExp _joinsNothingAfter = RegExp('[\u0621-\u0625\u0627\u0629'
       '\u062F-\u0632\u0648\u0671-\u0677\u0688-\u0699\u06C0\u06C3-\u06CB'
       '\u06CD\u06CF\u06D2-\u06D5\u06E5\u06E6\u06EE\u06EF\u0710\u0715-\u0719'

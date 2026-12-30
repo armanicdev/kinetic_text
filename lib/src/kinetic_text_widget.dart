@@ -395,9 +395,7 @@ class _KineticTextState extends State<KineticText>
     _readMotionSetting();
     final sameEffects = listEquals(old.effects, widget.effects) &&
         listEquals(old.runs, widget.runs);
-    if (widget.progress != null) {
-      if (old.progress == null) _jumpTo(1); // driven from outside from now on
-    } else if (widget.replayKey != old.replayKey) {
+    if (widget.replayKey != old.replayKey && widget.progress == null) {
       _play(from: 0);
     } else if (!sameEffects || old.text != widget.text) {
       _rejoin();

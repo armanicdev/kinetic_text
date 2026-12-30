@@ -312,13 +312,23 @@ void main() {
       await tester.pumpWidget(label(own));
       controller.play();
       await tester.pumpAndSettle();
-      // Nor for one that is given it half-way.
+      // Nor for one that is given it half-way, while something else follows
+      // the run it was on.
       await tester.pumpWidget(page(const SizedBox()));
-      await tester.pumpWidget(label(null));
+      Widget both(Animation<double>? progress) => page(Column(children: [
+            if (controller.isAttached)
+              AnimatedBuilder(
+                  animation: controller.progress!,
+                  builder: (_, __) =>
+                      SizedBox(height: controller.progress!.value)),
+            SizedBox(key: const ValueKey('label'), child: label(progress)),
+          ]));
+      await tester.pumpWidget(both(null));
+      await tester.pumpWidget(both(null));
       await tester.pump(quick);
-      await tester.pumpWidget(label(own));
-      expect(tester.binding.transientCallbackCount, 0);
-      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpWidget(both(own));
+      expect(tester.takeException(), isNull);
+      await tester.pumpAndSettle();
       await tester.pumpWidget(page(const SizedBox()));
     });
 

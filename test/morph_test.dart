@@ -71,6 +71,7 @@ void main() {
       ('کراوە', 'بکراوە', 0, 4),
       ('کراوە', 'ناکراوە', 0, 5),
       ('سڵاو ١', 'سڵاو ٢', 4, 0),
+      ('شي', 'شيء', 2, 0), // a hamza joins nothing
       // Right to left too, but written letter by letter: Hebrew and Thaana.
       ('ילד', 'ילדה', 3, 0),
       ('ילד', 'הילד', 0, 3),
