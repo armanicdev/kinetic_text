@@ -49,6 +49,9 @@ What is drawn:
 - **The ellipsis** of a text cut after a space vanished while anything moved.
   It belongs to the last letter now, and moves with it.
 - A word broken over several lines moves with all of its lines.
+- A word set apart by a direction mark, as a name in a sentence that reads the
+  other way should be, is highlighted and turns where it stands. Its box went
+  on to wherever the mark had been put.
 - **Letter-spaced text in a box exactly as wide**, as in a dialog or a `Row`,
   keeps still but for what moves. Centred, all of it could jump by half of the
   spacing as an effect set in, or its last word to the next line.

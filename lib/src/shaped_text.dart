@@ -1071,8 +1071,16 @@ class _Measure {
   /// Add the unit `[start, end)`, or return false when it has no box of its
   /// own: it is past the last line shown, or it has no width.
   bool _add(int start, int end) {
-    final boxes = _boxes(start, end);
-    if (boxes.isEmpty) return false;
+    var boxes = _boxes(start, end);
+    if (boxes.length > 1) {
+      // What has no width does not count: a direction mark at the front of a
+      // word may even be left behind on the line before.
+      boxes = [
+        for (final b in boxes)
+          if (b.right > b.left) b,
+      ];
+    }
+    if (boxes.isEmpty || boxes.first.right <= boxes.first.left) return false;
     var rect = boxes.first.toRect();
     var line = _lineAt(rect);
     if (boxes.length > 1) {
@@ -1089,10 +1097,6 @@ class _Measure {
         line = held.first;
         pieces[units.length] = [for (final l in held) (l, byLine[l]!)];
       }
-    }
-    if (rect.width <= 0) {
-      pieces.remove(units.length);
-      return false;
     }
     units.add(UnitBox(
       index: units.length,

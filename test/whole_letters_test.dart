@@ -340,6 +340,30 @@ void main() {
       t.dispose();
     });
 
+    test('does not stretch a word to where it stands', () {
+      final john = shape('John', unit: TextUnit.word);
+      for (final open in ['', '\u2066', '\u2068']) {
+        final s = shape('بەخێربێیت ${open}John Smith\u2069 بۆ ئێرە',
+            unit: TextUnit.word);
+        expect(s.units[1].width, closeTo(john.width, 0.5));
+        s.dispose();
+      }
+      john.dispose();
+    }, skip: !haveLeraw);
+
+    test('left at the end of a line does not have the word begin there', () {
+      const text = 'سڵاو\t\u202BAli';
+      final wide = shape(text, unit: TextUnit.word);
+      for (var width = wide.width; width > wide.width / 2; width -= 3) {
+        final s = shape(text, unit: TextUnit.word, maxWidth: width);
+        expect(s.lineRectsOf([1]).length, 1);
+        expect(s.units[1].line, s.lines.length - 1, reason: 'at $width');
+        expect(s.units[1].direction, TextDirection.ltr);
+        s.dispose();
+      }
+      wide.dispose();
+    }, skip: !haveLeraw);
+
     test('has no letter turn about the middle of the word', () async {
       const text = '\u2068سڵاو\u2069';
       final s = ShapedText.shape(
