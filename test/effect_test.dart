@@ -2,6 +2,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kinetic_text/kinetic_text.dart';
 
+import 'support/ink.dart' show CountingCanvas;
+
 void main() {
   _rollTests();
   _secondTenTests();
@@ -51,6 +53,38 @@ void main() {
         text: t,
         direction: TextDirection.ltr,
       );
+
+  test('a typewriter waits where its first letter will come', () {
+    for (final (text, direction, start) in const [
+      ('Pay before Friday', TextDirection.ltr, 11), // the last word types
+      ('Ali لێرەیە', TextDirection.rtl, 0), // a Latin word comes first
+      ('سڵاو هاوڕێ', TextDirection.rtl, 5),
+    ]) {
+      final s = ShapedText.shape(
+        span: TextSpan(text: text, style: const TextStyle(fontSize: 16)),
+        text: text,
+        direction: direction,
+      );
+      final slice = UnitSlice(s.unitsInRange(start, text.length));
+      final frame = TextFrame(
+        shaped: s,
+        progress: 0,
+        time: 0,
+        poses: List.generate(s.units.length, (_) => UnitPose()),
+      );
+      const Typewriter(cursor: Color(0xFF000000)).apply(frame, slice);
+      final canvas = CountingCanvas();
+      frame.over.single(canvas, frame);
+      final cursor = canvas.rounded.single;
+      final first = s.units[slice.units.first];
+      if (first.direction == TextDirection.ltr) {
+        expect(cursor.left, closeTo(first.rect.left, 0.01), reason: text);
+      } else {
+        expect(cursor.right, closeTo(first.rect.right, 0.01), reason: text);
+      }
+      s.dispose();
+    }
+  });
 
   test('morph diff keeps a shared suffix and prefix', () {
     final a = shape('Autumn Sale');

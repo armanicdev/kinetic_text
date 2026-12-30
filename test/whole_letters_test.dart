@@ -137,6 +137,107 @@ void main() {
     });
   });
 
+  group('letters drawn one by one make the whole text', () {
+    Future<void> check(ShapedText s) async {
+      final reason = '"${s.text}", ${s.direction.name}, ${s.size}';
+      final all = await render(s, (c) => s.painter.paint(c, Offset.zero));
+      final each = await render(s, (c) {
+        for (final u in s.units) {
+          s.paintUnits(c, [u.index]);
+        }
+      });
+      expect(all.movedTo(each), lessThan(all.ink * 0.02), reason: reason);
+      for (final u in s.units) {
+        final line = s.lineOf(u);
+        expect(u.rect.left, greaterThan(line.left - 1), reason: reason);
+        expect(u.rect.right, lessThan(line.right + 1), reason: reason);
+      }
+      s.dispose();
+    }
+
+    // The engine boxes the letters before a line break beside their ink when
+    // they read right to left: they were cut in two as they moved.
+    test('before a line break', () async {
+      for (final text in [
+        'بەڵێ\nنەخێر',
+        'سڵاو هاوڕێ\n بەخێربێیت\n\nسوپاس\n',
+        'Ali سڵاو\nنوێ',
+        'سڵاو \nAli!\r\nنوێ',
+        '(Ali)\nسڵاو\n',
+        'سڵاو\u2028نوێ',
+        'سڵاو\n',
+      ]) {
+        for (final direction in TextDirection.values) {
+          await check(shape(text, direction: direction));
+          await check(
+              shape(text, direction: direction, align: TextAlign.center));
+          await check(
+              shape(text, direction: direction, maxLines: 1, ellipsis: '…'));
+        }
+      }
+    }, skip: !haveLeraw);
+
+    test('where a line wraps at a space in the middle of it', () async {
+      // The end of a Latin line is in the middle, once Kurdish came before.
+      const text = 'سڵاو Hello World نوێ';
+      for (final align in [TextAlign.start, TextAlign.justify]) {
+        final s = shape(text, maxWidth: 140, align: align);
+        expect(s.lines.length, 2);
+        await check(s);
+        await check(shape(text, maxWidth: 140, align: align, maxLines: 1));
+      }
+    }, skip: !haveLeraw);
+
+    test('on lines lower than the letters are', () async {
+      for (final text in ['Åse j\nÅse j\nÅse j', 'ڕێژ\nڕێژ\nڕێژ']) {
+        await check(shape(text, style: leraw.copyWith(height: 0.5)));
+      }
+    }, skip: !haveLeraw);
+
+    test('where a blank line is the last one shown', () async {
+      for (final text in ['one and another\n\ntwo', 'بەڵێ پشتڕاستە\n\nنەخێر']) {
+        await check(shape(text, maxLines: 2, ellipsis: '…'));
+      }
+    }, skip: !haveLeraw);
+
+    // Whether the last word fits is a matter of the last digit then, and the
+    // engine adds the letters up otherwise when only some of them have ink:
+    // all jumped by half of the spacing, or a word to the next line.
+    test('letter-spaced, in a box exactly as wide', () async {
+      Future<void> snug(String text, double size, double spacing) async {
+        final style = leraw.copyWith(fontSize: size, letterSpacing: spacing);
+        final free = shape(text, style: style, align: TextAlign.center);
+        final width = free.maxIntrinsicWidth;
+        await check(free);
+        await check(shape(text,
+            style: style, align: TextAlign.center, maxWidth: width));
+      }
+
+      for (final size in [18.0, 20.0, 21.5, 26.0, 28.7]) {
+        await snug('Fresh harvest', size, 1.7);
+        await snug('one\nand another', size, 2.6);
+      }
+      for (final spacing in [3.0, 4.0, 5.0]) {
+        await snug(
+            'office wonderful LATE OPEN offer wonderful sale New LATE '
+            'wonderful office 20%',
+            39,
+            spacing);
+      }
+    }, skip: !haveLeraw);
+  });
+
+  test('a line reaches as far as its ellipsis', () {
+    for (final direction in TextDirection.values) {
+      final s = shape('A label far too long for it',
+          direction: direction, maxWidth: 150, maxLines: 1, ellipsis: '…');
+      final all = s.boundsOf([for (final u in s.units) u.index]);
+      expect(s.lines.single.left, closeTo(all.left, 0.01));
+      expect(s.lines.single.right, closeTo(all.right, 0.01));
+      s.dispose();
+    }
+  }, skip: !haveLeraw);
+
   group('characters the font sets as one glyph', () {
     test('are one unit', () {
       // Split, each third of an `ffi` flew off on its own.

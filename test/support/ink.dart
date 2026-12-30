@@ -28,6 +28,8 @@ ShapedText shape(
   TextStyle style = leraw,
   InlineSpan? span,
   TextUnit unit = TextUnit.grapheme,
+  TextDirection? direction,
+  TextAlign align = TextAlign.start,
   double maxWidth = double.infinity,
   int? maxLines,
   String? ellipsis,
@@ -35,7 +37,8 @@ ShapedText shape(
     ShapedText.shape(
       span: span ?? TextSpan(text: text, style: style),
       text: text,
-      direction: ShapedText.directionOf(text) ?? TextDirection.ltr,
+      direction: direction ?? ShapedText.directionOf(text) ?? TextDirection.ltr,
+      align: align,
       unit: unit,
       maxWidth: maxWidth,
       maxLines: maxLines,
@@ -173,11 +176,12 @@ class Pixels {
       );
 }
 
-/// Counts what is asked of a canvas, remembers the paragraphs, and draws
-/// nothing.
+/// Counts what is asked of a canvas, remembers the paragraphs and the rounded
+/// rects, and draws nothing.
 class CountingCanvas implements Canvas {
   final Map<Symbol, int> _calls = {};
   final List<ui.Paragraph> paragraphs = [];
+  final List<RRect> rounded = [];
 
   int count(Symbol method) => _calls[method] ?? 0;
 
@@ -186,6 +190,9 @@ class CountingCanvas implements Canvas {
     _calls.update(invocation.memberName, (n) => n + 1, ifAbsent: () => 1);
     if (invocation.memberName == #drawParagraph) {
       paragraphs.add(invocation.positionalArguments.first as ui.Paragraph);
+    }
+    if (invocation.memberName == #drawRRect) {
+      rounded.add(invocation.positionalArguments.first as RRect);
     }
     return null;
   }

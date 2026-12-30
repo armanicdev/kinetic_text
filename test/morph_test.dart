@@ -47,6 +47,7 @@ void main() {
           ('گەشت', 'گەشتەکان', null),
           ('کتێبخانە', 'کتێب', null),
           ('مەبلەغ', 'مەبلەغەکە', null), // as wide as it was
+          ('هەولێر', 'هەولێر\nدهۆک', null), // only the first line shows
         ]) {
           await tester.pumpWidget(page(const SizedBox()));
           await tester.pumpWidget(morph(from, style, align));

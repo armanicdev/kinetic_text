@@ -148,9 +148,10 @@ class ShapedText {
   static int debugShapeCount = 0;
 
   /// How far a unit's ink may reach past its box and still move whole, as a
-  /// fraction of its line's height — on each side, and below or above its
-  /// line. Generous for tails and marks (a `ڕ` reaches ~0.2 of a line), small
-  /// enough that a class needs only a handful of twins.
+  /// fraction of its line's height (of its font size, on a line lower than
+  /// that) — on each side, and below or above its line. Generous for tails and
+  /// marks (a `ڕ` reaches ~0.2 of a line), small enough that a class needs only
+  /// a handful of twins.
   static const double overhang = 0.4;
 
   ShapedText._({
@@ -159,8 +160,10 @@ class ShapedText {
     required this.unit,
     required this.direction,
     required this.runRanges,
+    required double maxWidth,
     required _Lay lay,
   })  : _lay = lay,
+        _maxWidth = maxWidth,
         _decorated = _isDecorated(painter.text!);
 
   /// Shape [span] between [minWidth] and [maxWidth] and index its units.
@@ -187,7 +190,8 @@ class ShapedText {
     List<(int, int)> runRanges = const [],
   }) {
     debugShapeCount++;
-    TextPainter lay(InlineSpan s, {bool free = false}) => TextPainter(
+    TextPainter lay(InlineSpan s, {bool free = false, double? width}) =>
+        TextPainter(
           text: s,
           textDirection: direction,
           textScaler: scaler,
@@ -198,11 +202,12 @@ class ShapedText {
           locale: locale,
           textHeightBehavior: textHeightBehavior,
         )..layout(
-            minWidth: free ? 0 : minWidth,
-            maxWidth: free ? double.infinity : maxWidth,
+            minWidth: free ? 0 : math.min(minWidth, width ?? minWidth),
+            maxWidth: free ? double.infinity : width ?? maxWidth,
           );
     final shaped = ShapedText._(
       painter: lay(span),
+      maxWidth: maxWidth,
       text: text,
       unit: unit,
       direction: direction,
@@ -222,6 +227,7 @@ class ShapedText {
   final TextPainter painter;
 
   final _Lay _lay;
+  final double _maxWidth;
 
   /// Whether any span carries a decoration or a background.
   bool _decorated;
@@ -241,7 +247,16 @@ class ShapedText {
   late final List<ui.LineMetrics> _metrics = painter.computeLineMetrics();
 
   /// Every laid-out line, top to bottom.
-  late final List<LineBand> lines = List.unmodifiable([
+  late final List<LineBand> lines =
+      painter.ellipsis != null && painter.didExceedMaxLines
+          ? List.unmodifiable([
+              ..._bands.take(_bands.length - 1),
+              _withEllipsis(_bands.last),
+            ])
+          : _bands;
+
+  /// The lines as the engine measures them, an ellipsis left out.
+  late final List<LineBand> _bands = List.unmodifiable([
     for (final (i, m) in _metrics.indexed)
       LineBand(
         index: i,
@@ -252,6 +267,26 @@ class ShapedText {
         right: m.left + m.width,
       ),
   ]);
+
+  LineBand _withEllipsis(LineBand band) {
+    var LineBand(:left, :right) = band;
+    for (final u in units) {
+      for (final (line, rect)
+          in _geometry.pieces[u.index] ?? [(u.line, u.rect)]) {
+        if (line != band.index) continue;
+        left = math.min(left, rect.left);
+        right = math.max(right, rect.right);
+      }
+    }
+    return LineBand(
+      index: band.index,
+      top: band.top,
+      bottom: band.bottom,
+      baseline: band.baseline,
+      left: left,
+      right: right,
+    );
+  }
 
   late final _Geometry _geometry = _Measure(this).read();
 
@@ -367,7 +402,7 @@ class ShapedText {
   }
 
   late final double _tallestLine =
-      lines.fold(0.0, (h, l) => math.max(h, l.height));
+      _bands.fold(0.0, (h, l) => math.max(h, l.height));
 
   /// Bounds generous enough for a resting paragraph and every cell: the
   /// paragraph plus a line height on every side. The compositor grows this
@@ -417,20 +452,48 @@ class ShapedText {
     return stroke.twin ??= _layStroke(null, width, color);
   }
 
-  TextPainter _layTwin(int cls) => _lay(
-        _Reink(codeClasses: _geometry.codeClasses, cls: cls, plain: _decorated)
-            .span(painter.text!, _Ink.root),
-      );
+  TextPainter _layTwin(int cls) => _layInk(
+      _Reink(codeClasses: _geometry.codeClasses, cls: cls, plain: _decorated));
 
-  TextPainter _layStroke(int? cls, double width, Color? color) => _lay(
-        _Reink(
-          codeClasses: cls == null ? null : _geometry.codeClasses,
-          cls: cls ?? 0,
-          stroke: width,
-          strokeColor: color,
-          plain: true,
-        ).span(painter.text!, _Ink.root),
-      );
+  TextPainter _layStroke(int? cls, double width, Color? color) =>
+      _layInk(_Reink(
+        codeClasses: cls == null ? null : _geometry.codeClasses,
+        cls: cls ?? 0,
+        stroke: width,
+        strokeColor: color,
+        plain: true,
+      ));
+
+  /// Lay the text out again in other [ink].
+  ///
+  /// The engine adds up the letters of a line in the pieces they are inked in,
+  /// so the sum may differ in its last digit — and in a box that is exactly as
+  /// wide as the text, that digit decides whether the last word still fits. A
+  /// twin that breaks its lines elsewhere gets a hair more room, or less.
+  TextPainter _layInk(_Reink ink) {
+    final span = ink.span(painter.text!, _Ink.root);
+    final twin = _lay(span);
+    if (_breaksLikeText(twin)) return twin;
+    final width = _maxWidth.isFinite ? _maxWidth : painter.maxIntrinsicWidth;
+    for (final hair in const [0.01, -0.01]) {
+      final other = _lay(span, width: width + hair);
+      if (_breaksLikeText(other)) {
+        twin.dispose();
+        return other;
+      }
+      other.dispose();
+    }
+    return twin;
+  }
+
+  bool _breaksLikeText(TextPainter twin) {
+    final lines = twin.computeLineMetrics();
+    if (lines.length != _metrics.length) return false;
+    for (var i = 0; i < lines.length; i++) {
+      if ((lines[i].width - _metrics[i].width).abs() > 0.1) return false;
+    }
+    return true;
+  }
 
   _Stroke _strokeOf(double width, Color? color) {
     final key = (width, color);
@@ -447,27 +510,61 @@ class ShapedText {
     if (kept != null) return kept;
     final twin = _twins[cls];
     return _inks[cls] =
-        twin != null ? _record(twin) : _recordOnce(_layTwin(cls));
+        twin != null ? _record(twin, cls) : _recordOnce(_layTwin(cls), cls);
   }
 
   ui.Picture _strokeInkOf(int? cls, double width, Color? color) {
     final stroke = _strokeOf(width, color);
     return stroke.inks[cls] ??= cls == null && stroke.twin != null
-        ? _record(stroke.twin!)
-        : _recordOnce(_layStroke(cls, width, color));
+        ? _record(stroke.twin!, null)
+        : _recordOnce(_layStroke(cls, width, color), cls);
   }
 
-  static ui.Picture _record(TextPainter painter) {
+  /// Record [twin], which inks the units of class [cls] or, when that is null,
+  /// all there is.
+  ui.Picture _record(TextPainter twin, int? cls) {
     final recorder = ui.PictureRecorder();
-    painter.paint(Canvas(recorder), Offset.zero);
+    final canvas = Canvas(recorder);
+    final byShift = cls == null ? null : _byShift(twin, cls);
+    if (byShift == null) {
+      twin.paint(canvas, Offset.zero);
+    } else {
+      for (final MapEntry(key: dx, value: area) in byShift.entries) {
+        canvas.save();
+        canvas.clipPath(area, doAntiAlias: false);
+        twin.paint(canvas, Offset(dx, 0));
+        canvas.restore();
+      }
+    }
     return recorder.endRecording();
   }
 
-  /// Record [painter] and let it go: the recording holds the glyphs it needs.
-  static ui.Picture _recordOnce(TextPainter painter) {
-    final picture = _record(painter);
-    painter.dispose();
+  /// Record [twin] and let it go: the recording holds the glyphs it needs.
+  ui.Picture _recordOnce(TextPainter twin, int? cls) {
+    final picture = _record(twin, cls);
+    twin.dispose();
     return picture;
+  }
+
+  /// How far [twin] has to be moved for the units of class [cls] to stand where
+  /// the text has them, and which cells go with each distance — or null when
+  /// they do stand there, which is all but always.
+  ///
+  /// The engine puts half of the letter spacing before a line that fills its
+  /// box to the last digit, and none before one it has to align. Whether a line
+  /// does is the same matter of rounding as in [_layInk].
+  Map<double, Path>? _byShift(TextPainter twin, int cls) {
+    final lines = twin.computeLineMetrics();
+    if (lines.length != _metrics.length) return null;
+    final shifts = [
+      for (final (i, m) in lines.indexed) _metrics[i].left - m.left
+    ];
+    if (shifts.every((dx) => dx.abs() < 0.01)) return null;
+    final areas = <double, Path>{};
+    for (final i in _geometry.members[cls]) {
+      (areas[shifts[units[i].line]] ??= Path()).addRect(_geometry.cells[i]);
+    }
+    return areas;
   }
 
   /// Decorations and backgrounds only — no glyph ink — in the original's own
@@ -475,9 +572,8 @@ class ShapedText {
   /// letters is drawn once, exactly, and stays on the line.
   void _paintDecorations(Canvas canvas) {
     if (!_decorated) return;
-    canvas.drawPicture(_decorInk ??= _recordOnce(_lay(
-      _Reink(decorOnly: true).span(painter.text!, _Ink.root),
-    )));
+    canvas.drawPicture(
+        _decorInk ??= _recordOnce(_layInk(_Reink(decorOnly: true)), null));
   }
 
   /// Paint exactly the ink of the units of [indices], at rest — their tails
@@ -680,26 +776,7 @@ extension ShapedTextInternals on ShapedText {
   void paintBare(Canvas canvas, List<bool>? skip) => _paintTwins(canvas, skip);
 
   /// The font size each unit is set in, before any text scaling.
-  List<double> get fontSizes {
-    final units = this.units;
-    final sizes = List<double>.filled(units.length, kDefaultFontSize);
-    var offset = 0;
-    var i = 0;
-    void walk(InlineSpan span, double above) {
-      final size = span.style?.fontSize ?? above;
-      offset += span is TextSpan ? span.text?.length ?? 0 : 1;
-      while (i < units.length && units[i].start < offset) {
-        sizes[i++] = size;
-      }
-      if (span is! TextSpan) return;
-      for (final c in span.children ?? const <InlineSpan>[]) {
-        walk(c, size);
-      }
-    }
-
-    walk(painter.text!, kDefaultFontSize);
-    return sizes;
-  }
+  List<double> get fontSizes => _fontSizesOf(units, painter.text!);
 
   /// The height of the tallest line.
   double get tallestLine => _tallestLine;
@@ -736,9 +813,32 @@ extension ShapedTextInternals on ShapedText {
   }
 }
 
-/// Lays a span out as the text it stands for was — or [free] of everything
-/// that wraps, cuts or aligns it, to see how wide its letters are by themselves.
-typedef _Lay = TextPainter Function(InlineSpan span, {bool free});
+/// The font size each of [units] of [span] is set in, before any text scaling.
+List<double> _fontSizesOf(List<UnitBox> units, InlineSpan span) {
+  final sizes = List<double>.filled(units.length, kDefaultFontSize);
+  var offset = 0;
+  var i = 0;
+  void walk(InlineSpan span, double above) {
+    final size = span.style?.fontSize ?? above;
+    offset += span is TextSpan ? span.text?.length ?? 0 : 1;
+    while (i < units.length && units[i].start < offset) {
+      sizes[i++] = size;
+    }
+    if (span is! TextSpan) return;
+    for (final c in span.children ?? const <InlineSpan>[]) {
+      walk(c, size);
+    }
+  }
+
+  walk(span, kDefaultFontSize);
+  return sizes;
+}
+
+/// Lays a span out as the text it stands for was, if need be in another
+/// [width] — or [free] of everything that wraps, cuts or aligns it, to see how
+/// wide its letters are by themselves.
+typedef _Lay = TextPainter Function(InlineSpan span,
+    {bool free, double? width});
 
 /// One stroke's outlines: the whole text's twin if it was asked for by name,
 /// and a recording per class (null = the whole text).
@@ -804,7 +904,7 @@ class _Measure {
   _Measure(this.shaped)
       : painter = shaped.painter,
         text = shaped.text,
-        lines = shaped.lines;
+        lines = shaped._bands;
 
   final ShapedText shaped;
   final TextPainter painter;
@@ -824,7 +924,14 @@ class _Measure {
         _lines();
     }
     _adoptEllipsis();
-    final cells = [for (final u in units) _cellFor(u)];
+    final sizes = _fontSizesOf(units, painter.text!);
+    final cells = [
+      for (final (i, u) in units.indexed)
+        _cellFor(u, painter.textScaler.scale(sizes[i])),
+    ];
+    if (_loneEllipsis case final rect?) {
+      cells.last = cells.last.expandToInclude(rect);
+    }
     final classes = _classify(cells);
     final members = <List<int>>[];
     for (var i = 0; i < classes.length; i++) {
@@ -852,10 +959,93 @@ class _Measure {
     );
   }
 
-  List<ui.TextBox> _boxes(int start, int end) => painter.getBoxesForSelection(
+  List<ui.TextBox> _boxes(int start, int end) {
+    final boxes = _boxesAsGiven(start, end);
+    if (_slips.isEmpty) return boxes;
+    return [for (final b in boxes) _inPlace(b)];
+  }
+
+  List<ui.TextBox> _boxesAsGiven(int start, int end) =>
+      painter.getBoxesForSelection(
         TextSelection(baseOffset: start, extentOffset: end),
         boxHeightStyle: ui.BoxHeightStyle.max,
       );
+
+  /// The lines on which the engine boxes letters further to the right than it
+  /// draws them: from where on, and how far.
+  ///
+  /// What hangs out of a line, the space it wraps at or a line break, takes no
+  /// room when it is drawn. But where it is not the rightmost of its line, as
+  /// in text that reads right to left, the boxes to the right of it are moved
+  /// on by its width — a line break's being that of whatever the font has for a
+  /// character it does not know.
+  late final Map<int, ({double from, double by})> _slips = () {
+    final slips = <int, ({double from, double by})>{};
+    if (lines.length < 2 &&
+        !painter.didExceedMaxLines &&
+        !_lineBreak.hasMatch(text)) {
+      return slips;
+    }
+    if (shaped.direction == TextDirection.ltr && !_rtl.hasMatch(text)) {
+      return slips;
+    }
+    // Most lines are boxed as far as they go, and nothing is wrong with them.
+    final beyond = <int>{};
+    for (final b in _boxesAsGiven(0, text.length)) {
+      final line = _lineAt(b.toRect());
+      if (b.right > lines[line].right + 0.01) beyond.add(line);
+    }
+    _lineHint = 0;
+    if (beyond.isEmpty) return slips;
+    final ranges = _lineRanges();
+    for (final (i, (start, end)) in ranges.indexed) {
+      final last = i + 1 == ranges.length;
+      final next = last ? text.length : ranges[i + 1].$1;
+      if (end == next || last && _endsInEllipsis(end)) continue;
+      final letters = _boxesAsGiven(start, end);
+      if (letters.isEmpty) continue;
+      final line = _lineAt(letters.first.toRect());
+      if (!beyond.contains(line)) continue;
+      final by =
+          letters.fold(0.0, (x, b) => math.max(x, b.right)) - lines[line].right;
+      if (by <= 0.01) continue; // it is what hangs out that goes further
+      var from = double.infinity;
+      for (final b in _boxesAsGiven(end, next)) {
+        if (_lineAt(b.toRect()) == line) from = math.min(from, b.left);
+      }
+      slips[line] = (from: from - 0.01, by: by);
+    }
+    _lineHint = 0;
+    return slips;
+  }();
+
+  /// Right-to-left letters and marks, as code units.
+  static final RegExp _rtl = RegExp('[\u0590-\u08FF\u200F\u202B\u202E\u2067'
+      '\uFB1D-\uFDFF\uFE70-\uFEFF\uD802\uD803\uD83A\uD83B]');
+
+  /// Whether the last line shown is cut off with an ellipsis after [end]. One
+  /// that ends in a line break never is, whatever comes after.
+  bool _endsInEllipsis(int end) {
+    if (painter.ellipsis == null || !painter.didExceedMaxLines) return false;
+    var at = end;
+    while (at < text.length && _isSpace(text[at])) {
+      if (_lineBreak.hasMatch(text[at])) {
+        return _boxesAsGiven(at, at + 1).isEmpty;
+      }
+      at++;
+    }
+    return true;
+  }
+
+  static final RegExp _lineBreak =
+      RegExp('[\n\u000B\u000C\r\u0085\u2028\u2029]');
+
+  ui.TextBox _inPlace(ui.TextBox b) {
+    final slip = _slips[_lineAt(b.toRect())];
+    if (slip == null || b.left < slip.from) return b;
+    return ui.TextBox.fromLTRBD(
+        b.left - slip.by, b.top, b.right - slip.by, b.bottom, b.direction);
+  }
 
   /// Add the unit `[start, end)`, or return false when it has no box of its
   /// own: it is past the last line shown, or it has no width.
@@ -971,12 +1161,21 @@ class _Measure {
   }
 
   void _lines() {
+    for (final (start, end) in _lineRanges()) {
+      if (end > start) _add(start, end);
+    }
+  }
+
+  /// Every line shown that has a character in it, without the spaces at its
+  /// end.
+  List<(int, int)> _lineRanges() {
+    final ranges = <(int, int)>[];
     // In text order. Asked for by a point in its middle, a short right-to-left
     // line that ends in a line break is taken for the one below it.
     var at = 0;
     while (at < text.length) {
       var range = painter.getLineBoundary(TextPosition(offset: at));
-      if (!range.isValid) return; // past the last line shown
+      if (!range.isValid) break; // past the last line shown
       if (range.end <= at) {
         // Where a line wraps, older web engines count the place to the line
         // before: ask a step further on. If none starts here all the same, it
@@ -992,9 +1191,10 @@ class _Measure {
       while (end > range.start && _isSpace(text[end - 1])) {
         end--;
       }
-      if (end > range.start) _add(range.start, end);
+      ranges.add((range.start, end));
       at = range.end;
     }
+    return ranges;
   }
 
   static bool _isSpace(String grapheme) {
@@ -1411,17 +1611,40 @@ class _Measure {
     );
   }
 
+  /// Where there may be an ellipsis with nothing else on its line, which the
+  /// engine does not box at all: the text was cut after an empty line. It goes
+  /// with the last unit too, but does not count for where that one's middle is.
+  Rect? get _loneEllipsis {
+    if (units.isEmpty || painter.ellipsis == null) return null;
+    if (!painter.didExceedMaxLines) return null;
+    final last = units.last;
+    final line = lines.last;
+    if ((pieces[last.index]?.last.$1 ?? last.line) == line.index) return null;
+    final reach = line.height * painter.ellipsis!.length;
+    return Rect.fromLTRB(line.left - line.height, line.top,
+        line.left + line.height + reach, line.bottom + line.height);
+  }
+
   // --- cells and classes -----------------------------------------------------
 
-  Rect _cellFor(UnitBox u) {
+  /// The cell of [u], whose letters are [size] high: room for the ink that
+  /// reaches out of its box. A `TextStyle.height` can have a line lower than
+  /// the letters on it, and then the letters go by.
+  Rect _cellFor(UnitBox u, double size) {
     final first = lines[u.line];
     final last = lines[pieces[u.index]?.last.$1 ?? u.line];
-    final m = math.max(first.height, last.height) * ShapedText.overhang;
+    final m = math.max(math.max(first.height, last.height), size) *
+        ShapedText.overhang;
     final top = first.index == 0 ? first.top - first.height : first.top - m;
     final bottom = last.index == lines.length - 1
         ? last.bottom + last.height
         : last.bottom + m;
-    return Rect.fromLTRB(u.rect.left - m, top, u.rect.right + m, bottom);
+    return Rect.fromLTRB(
+      u.rect.left - m,
+      math.min(top, first.baseline - size * 1.3),
+      u.rect.right + m,
+      math.max(bottom, last.baseline + size * 0.65),
+    );
   }
 
   /// Greedy colouring: a unit takes the lowest class no earlier unit whose

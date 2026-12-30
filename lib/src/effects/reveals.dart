@@ -254,9 +254,11 @@ class Typewriter extends TextEffect {
     final shown = (p * n + 1e-6).floor().clamp(0, n);
     int? lastUnit;
     var lastRank = -1;
+    int? firstUnit;
     for (var k = 0; k < n; k++) {
       final r = slice.rank(k, order);
       final on = r < shown;
+      if (r == 0) firstUnit ??= slice.units[k];
       if (!on) frame.pose(slice.units[k]).opacity *= 0;
       if (on && r > lastRank) {
         lastRank = r;
@@ -270,25 +272,17 @@ class Typewriter extends TextEffect {
     final blinkOn =
         !done || ((frame.time * 1e6 / blink.inMicroseconds) % 1.0) < 0.5;
     if (!blinkOn) return;
-    final reading = frame.directionOf(slice);
     frame.over.add((canvas, f) {
       final shaped = f.shaped;
-      final LineBand band;
-      final double x;
-      final bool rtl;
-      if (lastUnit == null) {
-        // Nothing typed yet: the cursor waits where the text starts reading.
-        band = shaped.lines.first;
-        rtl = reading == TextDirection.rtl;
-        x = rtl ? band.right : band.left;
-      } else {
-        // After the last letter typed, on the side its own run reads towards
-        // — past a Latin word inside a Kurdish line, it sits on the right.
-        final u = shaped.units[lastUnit];
-        band = shaped.lineOf(u);
-        rtl = u.direction == TextDirection.rtl;
-        x = rtl ? u.rect.left - 2 : u.rect.right + 2;
-      }
+      // After the last letter typed, on the side its own run reads towards —
+      // past a Latin word inside a Kurdish line, it sits on the right. Before
+      // anything is typed, it waits where the first letter will come.
+      final u = shaped.units[lastUnit ?? firstUnit ?? slice.units.first];
+      final band = shaped.lineOf(u);
+      final rtl = u.direction == TextDirection.rtl;
+      final x = lastUnit == null
+          ? (rtl ? u.rect.right : u.rect.left)
+          : (rtl ? u.rect.left - 2 : u.rect.right + 2);
       final h = band.height * 0.78;
       final top = band.top + (band.height - h) / 2;
       final r = RRect.fromRectAndRadius(

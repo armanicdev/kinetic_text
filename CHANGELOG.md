@@ -33,6 +33,11 @@ Measured in release builds, against 1.2.1:
 
 What is drawn:
 
+- **Kurdish and Arabic labels of more than one line.** On a line that ends in a
+  line break the letters were cut to pieces as they moved, and an `Underline`
+  or a `Highlight` was drawn beside its words: the engine boxes such letters
+  some way off their ink. They move whole now, and are marked where they are.
+  So are the words beside a Latin one that a right-to-left line wraps after.
 - **Ligatures are one unit**, as 1.0.0 said they were. The three letters of an
   `ffi` and the two of a lam-alef each flew off with a slice of the glyph, in
   every font that has them, Roboto included.
@@ -44,12 +49,20 @@ What is drawn:
 - **The ellipsis** of a text cut after a space vanished while anything moved.
   It belongs to the last letter now, and moves with it.
 - A word broken over several lines moves with all of its lines.
+- **Letter-spaced text in a box exactly as wide**, as in a dialog or a `Row`,
+  keeps still but for what moves. Centred, all of it could jump by half of the
+  spacing as an effect set in, or its last word to the next line.
+- Letters keep their tops and tails on lines set lower than they are, with a
+  `height` below 1.
 - `TextUnit.line` gives every line its unit. A short right-to-left line before
   a line break had none, and was missing until the end.
 - An underline or a background on the base style of a `KineticText.rich` stays
   on the line. It used to break up and fly off with the letters.
 - `MorphStyle.fold` leaves no hairlines above and below the text.
 - `Scramble` sets its stand-ins in the full style of nested spans.
+- A `Typewriter`'s cursor waits where its first letter will come. On one run of
+  a sentence it waited at the start of the sentence.
+- `ShapedText.lines` reach as far as their ellipsis does.
 
 `KineticText`, `TextMorph` and `TickerText`:
 
