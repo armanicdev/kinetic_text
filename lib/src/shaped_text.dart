@@ -549,7 +549,8 @@ class ShapedText {
     } else {
       for (final MapEntry(key: dx, value: area) in byShift.entries) {
         canvas.save();
-        canvas.clipPath(area, doAntiAlias: false);
+        // Nothing else has ink here: moved as one, there is nothing to cut.
+        if (byShift.length > 1) canvas.clipPath(area, doAntiAlias: false);
         twin.paint(canvas, Offset(dx, 0));
         canvas.restore();
       }
