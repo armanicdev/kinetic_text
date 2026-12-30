@@ -1,0 +1,18 @@
+name: Publish
+
+# A pushed version tag (v1.3.0) publishes that version to pub.dev. There is no
+# secret: pub.dev knows this repository, once "Enable publishing from GitHub
+# Actions" is on at https://pub.dev/packages/kinetic_text/admin, with the tag
+# pattern v{{version}}. Run by hand, it builds and checks the archive only.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+jobs:
+  publish:
+    permissions:
+      id-token: write # The short-lived token pub.dev asks for.
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
+    with:
+      test-run: ${{ github.event_name != 'push' }}
