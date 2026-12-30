@@ -23,12 +23,11 @@ Measured in release builds, against 1.2.1:
   second instead of sixty. A label with nothing to play is still at once.
 - **`TextMorph`** builds an exchange once instead of every frame, and shapes
   each text once: half the work on mount and on every change.
-- **Shaping** is two to three times faster for Latin text and up to twice for
-  Kurdish; Arabic full of ligatures takes a little longer than it did, now
-  that they are found and kept whole. It is skipped altogether for a new
-  colour (a theme fading from light to dark) and for a box that resizes
-  without moving a letter. Letters are only measured once something acts on
-  them.
+- **Shaping** is two to three times faster for Latin text, about twice for
+  Kurdish, and no slower for Arabic full of ligatures, though they are now
+  found and kept whole. It is skipped altogether for a new colour (a theme
+  fading from light to dark) and for a box that resizes without moving a
+  letter. Letters are only measured once something acts on them.
 
 ### Fixed
 

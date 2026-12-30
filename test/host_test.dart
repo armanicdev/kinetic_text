@@ -47,6 +47,24 @@ void main() {
       await tester.pumpAndSettle();
     });
 
+    testWidgets('says whether its label is moving', (tester) async {
+      final controller = KineticController();
+      await tester.pumpWidget(page(KineticText('abc',
+          controller: controller,
+          duration: quick * 10,
+          effects: const [Rise()])));
+      await tester.pump(quick * 3);
+      final progress = controller.progress!;
+      expect(progress.isAnimating, isTrue);
+      controller.stop();
+      expect(progress.isAnimating, isFalse);
+      expect(progress.value, closeTo(0.3, 0.01));
+      controller.resume();
+      expect(progress.isAnimating, isTrue);
+      await tester.pumpAndSettle();
+      expect((progress.isAnimating, progress.value), (false, 1));
+    });
+
     testWidgets('has its way with a label still waiting for its delay',
         (tester) async {
       var ends = 0;
@@ -281,6 +299,29 @@ void main() {
       }
     });
 
+    testWidgets('is not called for a label with a progress of its own',
+        (tester) async {
+      final own = AnimationController(vsync: tester, value: 0.3);
+      addTearDown(own.dispose);
+      final controller = KineticController();
+      Widget label(Animation<double>? progress) => page(KineticText('abc',
+          progress: progress,
+          controller: controller,
+          effects: const [Rise()],
+          onEnd: () => fail('it plays nothing of its own')));
+      await tester.pumpWidget(label(own));
+      controller.play();
+      await tester.pumpAndSettle();
+      // Nor for one that is given it half-way.
+      await tester.pumpWidget(page(const SizedBox()));
+      await tester.pumpWidget(label(null));
+      await tester.pump(quick);
+      await tester.pumpWidget(label(own));
+      expect(tester.binding.transientCallbackCount, 0);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpWidget(page(const SizedBox()));
+    });
+
     testWidgets('may rebuild its screen when the run takes no time',
         (tester) async {
       var ends = 0;
@@ -416,6 +457,44 @@ void main() {
     await tester.pumpWidget(label(reduce: false));
     expect(tester.binding.transientCallbackCount, greaterThan(0));
     await tester.pumpWidget(page(const SizedBox()));
+  });
+
+  testWidgets('a text seen whole is not taken back when motion returns',
+      (tester) async {
+    final key = GlobalKey();
+    final controller = KineticController();
+    for (final onEnd in [null, () {}]) {
+      for (final delay in [Duration.zero, quick * 4]) {
+        Widget label({required bool reduce}) => page(
+              RepaintBoundary(
+                key: key,
+                child: KineticText('Hello there',
+                    controller: controller,
+                    delay: delay,
+                    duration: quick * 10,
+                    effects: const [Typewriter()],
+                    onEnd: onEnd),
+              ),
+              reduce: reduce,
+            );
+        await tester.pumpWidget(page(const SizedBox()));
+        await tester.pumpWidget(label(reduce: false));
+        await tester.pump(quick * 2);
+        await tester.pumpWidget(label(reduce: true));
+        await tester.pump(quick);
+        final whole = (await shoot(tester, key)).ink;
+        await tester.pumpWidget(label(reduce: false));
+        await tester.pump(quick * 0.5);
+        expect((await shoot(tester, key)).ink, whole);
+        // The next run is shown again.
+        controller.replay();
+        await tester.pump();
+        await tester.pump(quick * 3);
+        expect((await shoot(tester, key)).ink, lessThan(whole * 0.7));
+        await tester.pumpAndSettle();
+        expect((await shoot(tester, key)).ink, whole);
+      }
+    }
   });
 
   testWidgets('what comes a frame after the label still plays', (tester) async {

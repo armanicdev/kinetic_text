@@ -428,7 +428,7 @@ class MorphDiff {
     // Whether letters x and y, the same but for what comes after them (or
     // before), are drawn as different shapes.
     bool reformed(UnitBox x, UnitBox y, {required bool after}) {
-      if (x.direction != TextDirection.rtl) return false;
+      if (!_mayJoin(from.text.substring(x.start, x.end))) return false;
       if ((x.width - y.width).abs() > x.rect.height * 0.02) return true;
       // As wide in both forms, an ع gives nothing away: does it join?
       return after
@@ -451,23 +451,36 @@ class MorphDiff {
 
   /// Whether the letters on either side of [at] in [text] join there.
   static bool _joined(String text, int at) {
-    if (at <= 0 || at >= text.length) return false;
-    if (ShapedText.directionOf(text[at]) != TextDirection.rtl) return false;
+    if (at <= 0 || at >= text.length || !_mayJoin(text[at])) return false;
     var i = at - 1;
     while (i > 0 && _mark.hasMatch(text[i])) {
       i--; // a vowel sign sits on its letter, and joins nothing
     }
-    return ShapedText.directionOf(text[i]) == TextDirection.rtl &&
-        !_joinNothingAfter.contains(text[i]);
+    return _mayJoin(text[i]) && !_joinsBackOnly.hasMatch(text[i]);
   }
 
   static final RegExp _mark = RegExp(r'\p{M}', unicode: true);
 
-  /// The Arabic letters that join the one before them, or none, but never the
-  /// one after: Joining_Type R and U of the Unicode Character Database.
-  static const String _joinNothingAfter =
-      'ءآأؤإاةدذرزوٱٲٳٴٵٶٷڈډڊڋڌڍڎڏڐڑڒړڔڕږڗژڙ'
-      'ۀۃۄۅۆۇۈۉۊۋۍۏےۓەۮۯݙݚݛݫݬݱݳݴݸݹ';
+  /// Whether [letter] is one of those that join their neighbours. Hebrew and
+  /// Thaana are written right to left too, but letter by letter.
+  static bool _mayJoin(String letter) =>
+      ShapedText.directionOf(letter) == TextDirection.rtl &&
+      !_apart.hasMatch(letter);
+
+  /// Hebrew, Thaana, Samaritan, the presentation forms and a few others: of
+  /// Joining_Type U in the Unicode Character Database.
+  static final RegExp _apart = RegExp('[\u0590-\u05FF\u0621\u0674\u06E5\u06E6'
+      '\u0780-\u07BF\u07F4\u07F5\u0800-\u083F\u0861\u0866\u0887\u08AD\u08C9'
+      '\uFB1D-\uFDFF\uFE70-\uFEFF]');
+
+  /// The letters that join the one before them, but never the one after: of
+  /// Joining_Type R.
+  static final RegExp _joinsBackOnly = RegExp('[\u0622-\u0625\u0627\u0629'
+      '\u062F-\u0632\u0648\u0671-\u0673\u0675-\u0677\u0688-\u0699\u06C0'
+      '\u06C3-\u06CB\u06CD\u06CF\u06D2-\u06D5\u06EE\u06EF\u0710\u0715-\u0719'
+      '\u071E\u0728\u072A\u072C\u072F\u074D\u0759-\u075B\u076B\u076C\u0771'
+      '\u0773\u0774\u0778\u0779\u0840\u0846\u0847\u0849\u0854\u0856-\u0858'
+      '\u0867\u0869-\u0882\u088E\u08AA-\u08AC\u08AE\u08B1\u08B2\u08B9]');
 }
 
 /// A label that rewrites itself in place: when [text] changes, the letters the

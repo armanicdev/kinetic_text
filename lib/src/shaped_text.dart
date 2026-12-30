@@ -975,11 +975,17 @@ class _Measure {
     // line that ends in a line break is taken for the one below it.
     var at = 0;
     while (at < text.length) {
-      final range = painter.getLineBoundary(TextPosition(offset: at));
+      var range = painter.getLineBoundary(TextPosition(offset: at));
       if (!range.isValid) return; // past the last line shown
       if (range.end <= at) {
-        at++; // a line break belongs to no line
-        continue;
+        // Where a line wraps, older web engines count the place to the line
+        // before: ask a step further on. If none starts here all the same, it
+        // is a line break, and belongs to no line.
+        range = painter.getLineBoundary(TextPosition(offset: at + 1));
+        if (range.start != at || range.end <= at) {
+          at++;
+          continue;
+        }
       }
       // Trim trailing whitespace so the box hugs the ink.
       var end = range.end;
@@ -1083,31 +1089,35 @@ class _Measure {
       final (from, to) = row;
       var width = 0.0;
       for (var i = from; i <= to; i++) {
+        // Set as two glyphs, a letter and its mark give up a pixel each, and
+        // make up for the one an `fi` keeps.
+        if (units[i].end - units[i].start > 1) return true;
         width += units[i].width;
       }
       width -= _widthIn(closer, units[from].start, units[to].end);
       return (width.abs() - (to - from + 1)).abs() > 0.05;
     });
-    closer.dispose();
-    if (rows.isEmpty) return;
-
-    final sample = _Sample(this, rows, _spacedOut);
-    for (final (from, to, shift) in sample.rows) {
-      for (var i = from; i < to; i++) {
-        var last = i;
-        var sum = sample.change(i, shift);
-        for (var k = i; k < to && sum > 0.01 && sum < 0.99;) {
-          sum += sample.change(++k, shift);
-          if ((sum - 1).abs() < 0.01) last = k;
+    if (rows.isNotEmpty) {
+      final change =
+          _Change(units, shaped._lay(painter.text!, free: true), closer);
+      for (final (from, to) in rows) {
+        for (var i = from; i < to; i++) {
+          var last = i;
+          var sum = change.of(i);
+          for (var k = i; k < to && sum > 0.01 && sum < 0.99;) {
+            sum += change.of(++k);
+            if ((sum - 1).abs() < 0.01) last = k;
+          }
+          while (last < to && _gap(units[last], units[last + 1]) < -0.01) {
+            last++;
+          }
+          if (last > i) ends[i] = last;
+          i = last;
         }
-        while (last < to && _gap(units[last], units[last + 1]) < -0.01) {
-          last++;
-        }
-        if (last > i) ends[i] = last;
-        i = last;
       }
+      change.before.dispose();
     }
-    sample.dispose();
+    closer.dispose();
   }
 
   /// Letters that join are not to be spaced, and newer engines do not. But
@@ -1117,58 +1127,107 @@ class _Measure {
   /// Off for all of them, first. A letter that keeps its width then is part of
   /// no glyph but its own; mostly that is every letter, and the end of it.
   void _byTurningOff(List<(int, int)> rows, Map<int, int> ends) {
-    InlineSpan apart(InlineSpan span) =>
-        _without(_ligatures, span, const [(0, _everything)]);
-    final all = shaped._lay(apart(painter.text!), free: true);
+    final apart = shaped._lay(
+      _without(_ligatures, painter.text!, const [(0, _everything)]),
+      free: true,
+    );
     rows.retainWhere((row) {
       final (from, to) = row;
       for (var i = from; i <= to; i++) {
-        if ((_widthOf(units[i], all) - units[i].width).abs() > 0.01) {
+        if ((_widthOf(units[i], apart) - units[i].width).abs() > 0.01) {
           return true;
         }
       }
       return false;
     });
-    all.dispose();
-    if (rows.isEmpty) return;
-
-    // A font may also set letters otherwise beside one another, each its own
-    // glyph, for the same reason: their widths are no parts of a whole.
-    final sample = _Sample(this, rows, apart);
-    final alone = sample.widthsAlone();
-    var left = <(int, int, int)>[];
-    for (final (from, to, shift) in sample.rows) {
-      var first = from;
-      for (var i = from; i <= to + 1; i++) {
-        final changes = i <= to && sample.change(i, shift) > 0.01;
-        if (changes && i > first && _partsOfOne(i - 1, i, alone)) continue;
-        if (i - first > 1) left.add((first, i - 1, shift));
-        first = changes ? i : i + 1;
+    var left = <(int, int)>[];
+    if (rows.isNotEmpty) {
+      // A font may also set letters otherwise beside one another, each its own
+      // glyph, for the same reason: their widths are no parts of a whole.
+      final change =
+          _Change(units, shaped._lay(painter.text!, free: true), apart);
+      final alone = _widthsAlone(rows);
+      for (final (from, to) in rows) {
+        var first = from;
+        for (var i = from; i <= to + 1; i++) {
+          final changes = i <= to && change.of(i) > 0.01;
+          if (changes && i > first && _partsOfOne(i - 1, i, alone)) continue;
+          if (i - first == 2 && !_alike(first, i - 1, alone, apart)) {
+            ends[first] = i - 1; // apart, they are no longer parts of a whole
+          } else if (i - first > 1) {
+            left.add((first, i - 1));
+          }
+          first = changes ? i : i + 1;
+        }
       }
+      change.before.dispose();
     }
+    apart.dispose();
+    if (left.isEmpty) return;
+
     // One letter at a time: the first of every such row at once, and the first
     // past the glyph that is in.
-    while (left.isNotEmpty) {
+    final sample = _Sample(this, left);
+    var going = sample.rows;
+    while (going.isNotEmpty) {
       final off = shaped._lay(
         _without(_ligatures, sample.span, [
-          for (final (from, _, shift) in left)
+          for (final (from, _, shift) in going)
             (units[from].start + shift, units[from].end + shift),
         ]),
         free: true,
       );
+      final change = _Change(units, sample.set, off);
       final rest = <(int, int, int)>[];
-      for (final (from, to, shift) in left) {
+      for (final (from, to, shift) in going) {
         var last = from;
-        while (last < to && sample.change(last + 1, shift, off) > 0.01) {
+        while (last < to && change.of(last + 1, shift) > 0.01) {
           last++;
         }
         if (last > from) ends[from] = last;
         if (last + 1 < to) rest.add((last + 1, to, shift));
       }
       off.dispose();
-      left = rest;
+      going = rest;
     }
-    sample.dispose();
+    sample.set.dispose();
+  }
+
+  /// How wide each unit of [rows] is all by itself, as the font has it before
+  /// any two letters are seen side by side.
+  Map<int, double> _widthsAlone(List<(int, int)> rows) {
+    // A text in one style has few letters, however long it is.
+    final root = painter.text!;
+    final plain = root is TextSpan && (root.children?.isEmpty ?? true);
+    final known = <String, int>{};
+    final ranges = <(int, int)>[];
+    final placeOf = <int, int>{}; // unit → its range
+    for (final (from, to) in rows) {
+      for (var i = from; i <= to; i++) {
+        final (start, end) = (units[i].start, units[i].end);
+        final letter = plain ? text.substring(start, end) : '';
+        final place = plain ? known[letter] : null;
+        placeOf[i] = place ?? ranges.length;
+        if (place != null) continue;
+        known[letter] = ranges.length;
+        ranges.add((start, end));
+      }
+    }
+    final set = shaped._lay(
+      _without(
+        const [..._ligatures, 'calt', 'kern', 'isol'],
+        _cut(root, ranges, between: ' '),
+        const [(0, _everything)],
+      ),
+      free: true,
+    );
+    var at = 0;
+    final widths = [
+      for (final (start, end) in ranges)
+        _widthIn(set, at, (at += end - start + 1) - 1),
+    ];
+    set.dispose();
+    return {for (final i in placeOf.keys) i: widths[placeOf[i]!]};
   }
 
   static const int _everything = 1 << 30;
@@ -1186,6 +1245,16 @@ class _Measure {
         b.width / _utf8Length(b.start, b.end);
     if (even.abs() < 0.005) return true;
     return (a.width / alone[i]! - b.width / alone[j]!).abs() < 0.001;
+  }
+
+  /// Whether units [i] and [j] are as much parts of a whole in [apart], where
+  /// they are none: then it is a coincidence that they are in the text.
+  bool _alike(int i, int j, Map<int, double> alone, TextPainter apart) {
+    final a = _widthOf(units[i], apart);
+    final b = _widthOf(units[j], apart);
+    final even = a / _utf8Length(units[i].start, units[i].end) -
+        b / _utf8Length(units[j].start, units[j].end);
+    return even.abs() < 0.005 || (a / alone[i]! - b / alone[j]!).abs() < 0.001;
   }
 
   /// The room between two letters side by side. Letters of their own never
@@ -1408,130 +1477,96 @@ class _Measure {
   }
 }
 
+/// By how much the letters of a text change their width between two ways of
+/// setting it, both of them free of lines: in the text itself an ellipsis may
+/// be counted into a letter, or the end of a line come after it.
+class _Change {
+  _Change(this.units, this.before, this.after);
+
+  final List<UnitBox> units;
+  final TextPainter before;
+  final TextPainter after;
+
+  /// For unit [i], its text standing [shift] code units further on.
+  double of(int i, [int shift = 0]) =>
+      (_Measure._widthOf(units[i], after, shift) -
+              _Measure._widthOf(units[i], before, shift))
+          .abs();
+}
+
 /// The words of a text that some rows of its letters are part of, set apart
 /// from the rest. A letter is as wide there as in the whole text, and a few
 /// words are laid out in a fraction of the time a paragraph takes.
 class _Sample {
-  _Sample(
-    this._of,
-    List<(int, int)> rows,
-    InlineSpan Function(InlineSpan) otherwise,
-  ) {
-    final text = _of.text;
+  _Sample(_Measure of, List<(int, int)> rows) {
+    final text = of.text;
     final words = <(int, int)>[];
+    var length = 0;
     for (final (from, to) in rows) {
-      var start = _of.units[from].start;
+      var start = of.units[from].start;
       if (words.isEmpty || start >= words.last.$2) {
         while (start > 0 && !_Measure._isSpace(text[start - 1])) {
           start--;
         }
-        var end = _of.units[to].end;
+        var end = of.units[to].end;
         while (end < text.length && !_Measure._isSpace(text[end])) {
           end++;
         }
         if (end < text.length) end++; // the space that keeps it to itself
         words.add((start, end));
-        _length += end - start;
+        length += end - start;
       }
-      this.rows.add((from, to, _length - words.last.$2));
+      this.rows.add((from, to, length - words.last.$2));
     }
-    span = _cut(_of.painter.text!, words);
-    _set = _of.shaped._lay(span, free: true);
-    _otherwise = _of.shaped._lay(otherwise(span), free: true);
+    span = _cut(of.painter.text!, words);
+    set = of.shaped._lay(span, free: true);
   }
 
-  final _Measure _of;
   late final InlineSpan span;
-  late final TextPainter _set;
-  late final TextPainter _otherwise;
-  int _length = 0;
+  late final TextPainter set;
 
   /// The rows, as first and last unit, and how far on in [span] than in the
   /// whole text they stand.
   final List<(int, int, int)> rows = [];
+}
 
-  /// By how much the width of unit [i], its text standing [shift] code units
-  /// further on in [span], changes when that is set otherwise, as asked for or
-  /// as in [other]. Held against the sample and not the text itself, where an
-  /// ellipsis may be counted into a letter, or the end of a line come after it.
-  double change(int i, int shift, [TextPainter? other]) {
-    final unit = _of.units[i];
-    return (_Measure._widthOf(unit, other ?? _otherwise, shift) -
-            _Measure._widthOf(unit, _set, shift))
-        .abs();
-  }
-
-  /// How wide each unit of the rows is all by itself, as the font has it
-  /// before any two letters are seen side by side.
-  Map<int, double> widthsAlone() {
-    final units = [
-      for (final (from, to, _) in rows)
-        for (var i = from; i <= to; i++) i,
-    ];
-    final ranges = [
-      for (final i in units) (_of.units[i].start, _of.units[i].end),
-    ];
-    final painter = _of.shaped._lay(
-      _Measure._without(
-        const [..._Measure._ligatures, 'calt', 'kern', 'isol'],
-        _cut(_of.painter.text!, ranges, between: ' '),
-        const [(0, _Measure._everything)],
-      ),
-      free: true,
+/// [span] with only the code units in [ranges], which are in order and apart,
+/// in the styles they have, and [between] after each.
+InlineSpan _cut(
+  InlineSpan span,
+  List<(int, int)> ranges, {
+  String between = '',
+}) {
+  var offset = 0;
+  var next = 0; // the first range that does not end before [offset]
+  InlineSpan walk(InlineSpan s) {
+    if (s is! TextSpan) {
+      offset += 1;
+      return const TextSpan();
+    }
+    final t = s.text ?? '';
+    final start = offset;
+    final end = offset += t.length;
+    final kept = StringBuffer();
+    while (next < ranges.length && ranges[next].$1 < end) {
+      final (from, to) = ranges[next];
+      kept.write(t.substring(
+          math.max(from, start) - start, math.min(to, end) - start));
+      if (to > end) break; // it goes on in the next span
+      kept.write(between);
+      next++;
+    }
+    return TextSpan(
+      text: kept.toString(),
+      style: s.style,
+      locale: s.locale,
+      children: [
+        for (final c in s.children ?? const <InlineSpan>[]) walk(c),
+      ],
     );
-    final widths = <int, double>{};
-    var at = 0;
-    for (final (k, (start, end)) in ranges.indexed) {
-      widths[units[k]] = _Measure._widthIn(painter, at, at += end - start);
-      at++;
-    }
-    painter.dispose();
-    return widths;
   }
 
-  void dispose() {
-    _set.dispose();
-    _otherwise.dispose();
-  }
-
-  /// [span] with only the code units in [ranges], which are in order and
-  /// apart, in the styles they have, and [between] after each.
-  static InlineSpan _cut(
-    InlineSpan span,
-    List<(int, int)> ranges, {
-    String between = '',
-  }) {
-    var offset = 0;
-    var next = 0; // the first range that does not end before [offset]
-    InlineSpan walk(InlineSpan s) {
-      if (s is! TextSpan) {
-        offset += 1;
-        return const TextSpan();
-      }
-      final t = s.text ?? '';
-      final start = offset;
-      final end = offset += t.length;
-      final kept = StringBuffer();
-      while (next < ranges.length && ranges[next].$1 < end) {
-        final (from, to) = ranges[next];
-        kept.write(t.substring(
-            math.max(from, start) - start, math.min(to, end) - start));
-        if (to > end) break; // it goes on in the next span
-        kept.write(between);
-        next++;
-      }
-      return TextSpan(
-        text: kept.toString(),
-        style: s.style,
-        locale: s.locale,
-        children: [
-          for (final c in s.children ?? const <InlineSpan>[]) walk(c),
-        ],
-      );
-    }
-
-    return walk(span);
-  }
+  return walk(span);
 }
 
 /// The ink a span resolves to, carried down the tree so a stroked twin can

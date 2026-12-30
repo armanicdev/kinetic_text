@@ -175,6 +175,16 @@ void main() {
       }
     }, skip: !haveLeraw);
 
+    test('are one unit beside a letter set as two glyphs', () {
+      // A letter with two marks gives up a pixel for each, as if to make up for
+      // the one that the `fi` keeps.
+      for (final marked in ['a\u0301\u0302', 't\u0323', 'u\u0308\u030C']) {
+        final s = shape('fi${marked}b');
+        expect(unitsOf(s), ['fi', marked, 'b']);
+        s.dispose();
+      }
+    }, skip: !haveLeraw);
+
     test('are one unit across a change of colour, and apart when told', () {
       const red = TextStyle(color: Color(0xFFFF0000));
       final across = shape(

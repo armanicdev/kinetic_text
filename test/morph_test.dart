@@ -71,6 +71,10 @@ void main() {
       ('کراوە', 'بکراوە', 0, 4),
       ('کراوە', 'ناکراوە', 0, 5),
       ('سڵاو ١', 'سڵاو ٢', 4, 0),
+      // Right to left too, but written letter by letter: Hebrew and Thaana.
+      ('ילד', 'ילדה', 3, 0),
+      ('ילד', 'הילד', 0, 3),
+      ('ބަސް', 'ބަސްތައް', 2, 0),
       ('Total 1', 'Total 2', 5, 0),
     ]) {
       final a = shape(from);

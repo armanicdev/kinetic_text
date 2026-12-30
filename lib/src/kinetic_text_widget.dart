@@ -296,7 +296,7 @@ class _KineticTextState extends State<KineticText>
   late final AnimationController _progress;
 
   /// What is shown of the run; under reduced motion, its end.
-  late final ProxyAnimation _shown = ProxyAnimation(_progress);
+  late final _Shown _shown = _Shown(_progress);
 
   late final LoopClock _clock = LoopClock(this, (time) {
     var next = double.infinity;
@@ -359,9 +359,20 @@ class _KineticTextState extends State<KineticText>
     final reduced = reducesMotion(context, widget.reduceMotion);
     if (reduced == _reduced) return;
     _reduced = reduced;
-    _shown.parent = reduced ? kAlwaysCompleteAnimation : _progress;
-    reduced ? _letGo() : _rejoin();
+    if (reduced) {
+      _show();
+      _letGo();
+    } else if (_delay == null &&
+        !(_progress.isAnimating &&
+            _progress.status == AnimationStatus.forward)) {
+      _show();
+    }
+    // A text that has been seen whole is not taken back half-way: a run that is
+    // on goes on unseen, and the next one is shown.
   }
+
+  void _show() =>
+      _shown.parent = _reduced ? kAlwaysCompleteAnimation : _progress;
 
   /// Play once, on mount.
   void _autoplay() {
@@ -384,7 +395,9 @@ class _KineticTextState extends State<KineticText>
     _readMotionSetting();
     final sameEffects = listEquals(old.effects, widget.effects) &&
         listEquals(old.runs, widget.runs);
-    if (widget.replayKey != old.replayKey && widget.progress == null) {
+    if (widget.progress != null) {
+      if (old.progress == null) _jumpTo(1); // driven from outside from now on
+    } else if (widget.replayKey != old.replayKey) {
       _play(from: 0);
     } else if (!sameEffects || old.text != widget.text) {
       _rejoin();
@@ -393,13 +406,16 @@ class _KineticTextState extends State<KineticText>
     _syncClock();
   }
 
-  /// Whether a run is over as it starts: not shown, and waited for by nobody.
-  bool get _pointless => _reduced && widget.onEnd == null;
+  /// Whether a run is over as it starts: driven from outside there is none to
+  /// play, and one that is not shown may be waited for by nobody.
+  bool get _pointless =>
+      widget.progress != null || (_reduced && widget.onEnd == null);
 
   /// Play [from] there, or on from where it is.
   TickerFuture _play({double? from}) {
     if (_pointless) return _jumpTo(1);
     _halt();
+    _show();
     _starting = true;
     final run = _progress.forward(from: from);
     _starting = false;
@@ -411,6 +427,7 @@ class _KineticTextState extends State<KineticText>
   TickerFuture _reverse() {
     if (_pointless) return _jumpTo(0);
     _halt();
+    _show();
     return _progress.reverse();
   }
 
@@ -422,6 +439,7 @@ class _KineticTextState extends State<KineticText>
   /// Be at [value] at once.
   TickerFuture _jumpTo(double value) {
     _halt();
+    _show();
     _progress.value = value;
     return TickerFuture.complete();
   }
@@ -434,7 +452,8 @@ class _KineticTextState extends State<KineticText>
   }
 
   void _onStatus(AnimationStatus status) {
-    if (status != AnimationStatus.completed || widget.onEnd == null) return;
+    if (status != AnimationStatus.completed) return;
+    if (widget.onEnd == null || widget.progress != null) return;
     if (!_starting) {
       widget.onEnd!();
       return;
@@ -581,6 +600,15 @@ class _KineticTextState extends State<KineticText>
           widget.textDirection ?? ShapedText.directionOf(label) ?? direction,
     );
   }
+}
+
+/// The run as others see it. A [ProxyAnimation] goes by the status alone, and
+/// takes a run that was stopped half-way for one that is moving.
+class _Shown extends ProxyAnimation {
+  _Shown(super.animation);
+
+  @override
+  bool get isAnimating => parent?.isAnimating ?? false;
 }
 
 /// What the render object tells its state about the last frame it painted.
